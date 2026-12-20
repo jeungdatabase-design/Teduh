@@ -92,6 +92,14 @@ class PrefsStore(context: Context) {
         )
     }
 
+    var lastUserId: String?
+        get() = authPrefs.getString(KEY_LAST_USER_ID, null)
+        set(value) {
+            authPrefs.edit().apply {
+                if (value.isNullOrBlank()) remove(KEY_LAST_USER_ID) else putString(KEY_LAST_USER_ID, value)
+            }.commit()
+        }
+
     fun clearSession() {
         authPrefs.edit()
             .remove(KEY_ACCESS_TOKEN)
@@ -102,6 +110,24 @@ class PrefsStore(context: Context) {
             .remove(KEY_USER_NAME)
             .remove(KEY_PKCE_VERIFIER)
             .commit()
+    }
+
+    fun clearReminders() {
+        uiPrefs.edit().remove(KEY_REMINDERS).apply()
+    }
+
+    fun resetAccountUiState() {
+        uiPrefs.edit()
+            .remove(KEY_SEEDED)
+            .remove(KEY_REMINDERS)
+            .remove(KEY_LOCAL_MODE)
+            .remove(KEY_SORT)
+            .remove(KEY_FONT)
+            .remove(KEY_FONT_SIZE)
+            .remove(KEY_HUE)
+            .remove(KEY_THEME)
+            .remove(KEY_SOUND_VOL)
+            .apply()
     }
 
     fun loadReminders(): Map<String, NoteReminder> {
@@ -168,5 +194,6 @@ class PrefsStore(context: Context) {
         private const val KEY_USER_ID = "user_id"
         private const val KEY_USER_EMAIL = "user_email"
         private const val KEY_USER_NAME = "user_name"
+        private const val KEY_LAST_USER_ID = "last_user_id"
     }
 }

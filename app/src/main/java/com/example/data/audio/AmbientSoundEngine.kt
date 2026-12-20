@@ -25,7 +25,9 @@ import kotlin.random.Random
  */
 class AmbientSoundEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val trackLock = Any()
     private var playbackJob: Job? = null
+    private var activeTrack: AudioTrack? = null
     @Volatile
     private var masterVolume: Float = 0.7f
     @Volatile
@@ -68,6 +70,15 @@ class AmbientSoundEngine {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
             }.getOrNull() ?: return@launch
+
+            if (!isActive) {
+                runCatching { track.release() }
+                return@launch
+            }
+
+            synchronized(trackLock) {
+                activeTrack = track
+            }
 
             try {
                 track.play()
@@ -186,15 +197,22 @@ class AmbientSoundEngine {
                         }
                         phase = if (nextPhase > 1000.0) nextPhase - 1000.0 else nextPhase
                     }
-                    track.write(buffer, 0, chunkSamples)
+                    if (!isActive) break
+                    val written = runCatching { track.write(buffer, 0, chunkSamples) }.getOrDefault(-1)
+                    if (written < 0) break
                 }
             } finally {
-                runCatching {
-                    track.pause()
-                    track.flush()
-                    track.stop()
+                synchronized(trackLock) {
+                    if (activeTrack === track) {
+                        activeTrack = null
+                    }
+                    runCatching {
+                        track.pause()
+                        track.flush()
+                        track.stop()
+                    }
+                    runCatching { track.release() }
                 }
-                track.release()
             }
         }
     }
@@ -203,6 +221,16 @@ class AmbientSoundEngine {
         currentSound = AmbientSound.OFF
         playbackJob?.cancel()
         playbackJob = null
+        synchronized(trackLock) {
+            val track = activeTrack
+            if (track != null) {
+                runCatching {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                }
+            }
+        }
     }
 
     fun release() {

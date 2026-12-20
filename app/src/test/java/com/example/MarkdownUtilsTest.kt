@@ -3,6 +3,7 @@ package com.example
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.example.data.Note
+import com.example.util.FormatKind
 import com.example.util.MarkdownUtils
 import com.example.util.MdBlock
 import org.junit.Assert.assertEquals
@@ -98,5 +99,61 @@ class MarkdownUtilsTest {
     fun safeFilename_stripsUnsafeCharacters() {
         assertEquals("Catatan 2026.md", MarkdownUtils.safeFilename("Catatan: 2026/\\*?", "md"))
         assertEquals("catatan.html", MarkdownUtils.safeFilename("", "html"))
+    }
+
+    @Test
+    fun parseBlocks_preservesBlankLinesBetweenParagraphsAndReturnsEmptyForBlankSource() {
+        assertTrue(MarkdownUtils.parseBlocks("   \n\n  ").isEmpty())
+
+        val blocks = MarkdownUtils.parseBlocks("Paragraf satu\n\n\nParagraf dua")
+        assertEquals(4, blocks.size)
+        assertTrue(blocks[0] is MdBlock.Paragraph)
+        assertTrue(blocks[1] is MdBlock.BlankLine)
+        assertTrue(blocks[2] is MdBlock.BlankLine)
+        assertTrue(blocks[3] is MdBlock.Paragraph)
+    }
+
+    @Test
+    fun applyFormat_boldTogglesWrapAndUnwrap() {
+        val initial = TextFieldValue("Halo dunia", TextRange(5, 10))
+        val wrapped = MarkdownUtils.applyFormat(initial, FormatKind.BOLD)
+        assertEquals("Halo **dunia**", wrapped.text)
+        assertEquals(TextRange(7, 12), wrapped.selection)
+
+        val unwrapped = MarkdownUtils.applyFormat(wrapped, FormatKind.BOLD)
+        assertEquals("Halo dunia", unwrapped.text)
+        assertEquals(TextRange(5, 10), unwrapped.selection)
+
+        val unwrappedOuter = MarkdownUtils.applyFormat(
+            TextFieldValue("Halo **dunia**", TextRange(5, 14)),
+            FormatKind.BOLD
+        )
+        assertEquals("Halo dunia", unwrappedOuter.text)
+        assertEquals(TextRange(5, 10), unwrappedOuter.selection)
+    }
+
+    @Test
+    fun applyFormat_linkPlacesCursorAfterHttpsScheme() {
+        val linked = MarkdownUtils.applyFormat(TextFieldValue("Teduh", TextRange(0, 5)), FormatKind.LINK)
+        assertEquals("[Teduh](https://)", linked.text)
+        assertEquals(TextRange(16), linked.selection)
+        assertEquals("https://", linked.text.substring(8, linked.selection.start))
+    }
+
+    @Test
+    fun buildMarkdownLink_normalizesSchemeAndUsesFallbackLabel() {
+        val autoHttps = MarkdownUtils.buildMarkdownLink(
+            TextFieldValue("Buka ", TextRange(5)),
+            "Panduan",
+            "example.com/docs"
+        )
+        assertEquals("Buka [Panduan](https://example.com/docs)", autoHttps.text)
+
+        val upgraded = MarkdownUtils.buildMarkdownLink(
+            TextFieldValue("", TextRange.Zero),
+            "",
+            "http://teduh.app"
+        )
+        assertEquals("[teduh.app](https://teduh.app)", upgraded.text)
     }
 }

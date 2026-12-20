@@ -77,8 +77,7 @@ class NoteRepository(
             ?: return Result.failure(IllegalStateException("Sesi login kedaluwarsa. Silakan ketuk Masuk dengan Google lagi."))
         val result = authClient.exchangePkceCode(code, verifier)
         result.onSuccess { session ->
-            prefsStore.saveSession(session)
-            prefsStore.isLocalModeChosen = false
+            prepareLocalStoreForUser(session)
         }
         return result
     }
@@ -91,19 +90,44 @@ class NoteRepository(
         prefsStore.consumePendingPkceVerifier()
         val result = authClient.fetchUserSession(accessToken, refreshToken, expiresAtEpochSec)
         result.onSuccess { session ->
-            prefsStore.saveSession(session)
-            prefsStore.isLocalModeChosen = false
+            prepareLocalStoreForUser(session)
         }
         return result
+    }
+
+    private suspend fun prepareLocalStoreForUser(session: AuthSession) {
+        val previousOwner = prefsStore.lastUserId
+        if (previousOwner != session.user.id) {
+            clearAllLocalAccountData(resetUiPrefs = true)
+        }
+        prefsStore.saveSession(session)
+        prefsStore.lastUserId = session.user.id
+        prefsStore.isLocalModeChosen = false
+    }
+
+    suspend fun clearAllLocalAccountData(resetUiPrefs: Boolean = true) = withContext(Dispatchers.IO) {
+        dao.clearAllNotes()
+        dao.clearAllFolders()
+        dao.clearAllPendingDeletes()
+        folderIdCache.clear()
+        knownLocalFolders.clear()
+        if (resetUiPrefs) {
+            prefsStore.resetAccountUiState()
+        } else {
+            prefsStore.isSeeded = false
+            prefsStore.clearReminders()
+        }
+        onNotesChanged()
     }
 
     suspend fun signOut() {
         val session = prefsStore.loadSession()
         if (session != null) {
-            authClient.signOut(session.accessToken)
+            runCatching { authClient.signOut(session.accessToken) }
         }
         prefsStore.clearSession()
-        folderIdCache.clear()
+        prefsStore.lastUserId = null
+        clearAllLocalAccountData(resetUiPrefs = true)
     }
 
     suspend fun purgeExpiredTrashAndSeedIfNeeded(): Boolean = withContext(Dispatchers.IO) {
@@ -130,14 +154,16 @@ class NoteRepository(
         prefsStore.isSeeded = true
     }
 
-    suspend fun saveNoteLocal(note: Note) = withContext(Dispatchers.IO) {
+    suspend fun saveNoteLocal(note: Note, notifyWidget: Boolean = true) = withContext(Dispatchers.IO) {
         val hasSession = prefsStore.loadSession() != null
         if (note.folder.isNotBlank()) {
             ensureFolderLocal(note.folder)
         }
         dao.upsertNote(NoteEntity.fromDomain(note, pendingSync = hasSession))
-        onNotesChanged()
+        if (notifyWidget) onNotesChanged()
     }
+
+    fun notifyWidgetRefresh() = onNotesChanged()
 
     suspend fun ensureFolderLocal(name: String) = withContext(Dispatchers.IO) {
         val trimmed = name.trim().take(40)
@@ -274,8 +300,14 @@ class NoteRepository(
     }
 
     private suspend fun syncWithCloudOnce(session: AuthSession): UserPrefs? {
+        val syncUserId = session.user.id
+        fun isStillSameUser(): Boolean = prefsStore.loadSession()?.user?.id == syncUserId
+
+        if (!isStillSameUser()) return null
+
         // 1. Push any pending local deletions
         for (del in dao.getPendingDeletes()) {
+            if (!isStillSameUser()) return null
             try {
                 restClient.deleteNote(session.accessToken, del.id)
                 dao.clearPendingDelete(del.id)
@@ -288,11 +320,14 @@ class NoteRepository(
 
         // 2. Refresh folders in a single batch write
         val remoteFolders = restClient.fetchFolders(session.accessToken)
+        if (!isStillSameUser()) return null
         folderIdCache.clear()
         val namesById = mutableMapOf<String, String>()
+        val remoteFolderNames = HashSet<String>(remoteFolders.size)
         val remoteFolderEntities = remoteFolders.map { f ->
             folderIdCache[f.name] = f.id
             namesById[f.id] = f.name
+            remoteFolderNames.add(f.name)
             knownLocalFolders.add(f.name)
             FolderEntity(name = f.name, remoteId = f.id)
         }
@@ -300,14 +335,16 @@ class NoteRepository(
             dao.upsertFolders(remoteFolderEntities)
         }
 
-        // 3. Push any local folders missing remotely in a single batch write
+        // 3. Push any local folders that are referenced by pending notes or created locally
         val localFolders = dao.getAllFolders()
         val createdFolderEntities = mutableListOf<FolderEntity>()
         for (lf in localFolders) {
+            if (!isStillSameUser()) return null
             if (!folderIdCache.containsKey(lf.name)) {
                 val created = restClient.ensureFolder(session.accessToken, session.user.id, lf.name)
                 folderIdCache[created.name] = created.id
                 namesById[created.id] = created.name
+                remoteFolderNames.add(created.name)
                 knownLocalFolders.add(created.name)
                 createdFolderEntities.add(FolderEntity(name = created.name, remoteId = created.id))
             }
@@ -316,18 +353,22 @@ class NoteRepository(
             dao.upsertFolders(createdFolderEntities)
         }
 
-        // 4. Push any locally pending notes
+        // 4. Push any locally pending notes belonging to this user
         val pendingNotes = dao.getPendingSyncNotes()
         for (pn in pendingNotes) {
+            if (!isStillSameUser()) return null
             val domain = pn.toDomain()
             val fId = if (domain.folder.isNotBlank()) ensureRemoteFolderId(session.accessToken, session.user.id, domain.folder) else null
             restClient.upsertNote(session.accessToken, session.user.id, domain, fId)
             dao.markNoteSynced(domain.id, domain.updated)
         }
 
-        // 5. Pull remote notes & merge by updated timestamp
+        // 5. Pull remote notes, merge by updated timestamp, and prune stale synced notes removed remotely
         val remoteNotes = restClient.fetchAllNotes(session.accessToken, namesById)
-        val localById = dao.getAllNotes().associateBy { it.id }
+        if (!isStillSameUser()) return null
+        val remoteIds = remoteNotes.mapTo(HashSet(remoteNotes.size)) { it.id }
+        val localNotes = dao.getAllNotes()
+        val localById = localNotes.associateBy { it.id }
         val toUpsert = mutableListOf<NoteEntity>()
         for (rn in remoteNotes) {
             val local = localById[rn.id]
@@ -335,24 +376,48 @@ class NoteRepository(
                 toUpsert.add(NoteEntity.fromDomain(rn, pendingSync = false))
             }
         }
+        val toDeleteIds = localNotes
+            .filter { !it.pendingSync && it.id !in remoteIds }
+            .map { it.id }
+        var localChanged = false
         if (toUpsert.isNotEmpty()) {
             dao.upsertNotes(toUpsert)
+            localChanged = true
+        }
+        if (toDeleteIds.isNotEmpty()) {
+            dao.deleteNotesByIds(toDeleteIds)
+            localChanged = true
+        }
+
+        // Remove stale local folders not present in the active account's remote set
+        val staleFolders = dao.getAllFolders()
+            .map { it.name }
+            .filter { it !in remoteFolderNames }
+        if (staleFolders.isNotEmpty()) {
+            dao.deleteFoldersByNames(staleFolders)
+            staleFolders.forEach { knownLocalFolders.remove(it) }
+            localChanged = true
+        }
+
+        if (localChanged) {
             onNotesChanged()
         }
 
         // 6. Pull settings
         val remoteSettings = restClient.fetchSettings(session.accessToken)
+        if (!isStillSameUser()) return null
         if (remoteSettings != null) {
             prefsStore.saveUserPrefs(remoteSettings.prefs)
             if (remoteSettings.seeded) prefsStore.isSeeded = true
         }
 
-        // 7. Seed only if cloud & local both empty and never seeded
+        // 7. Seed only if cloud & local both empty and never seeded for this user
         val allAfter = dao.getAllNotes()
         if (allAfter.isEmpty() && !prefsStore.isSeeded && remoteSettings?.seeded != true) {
             seedStarterNotes()
             restClient.upsertSettings(session.accessToken, session.user.id, prefsStore.loadUserPrefs(), true)
             for (sn in dao.getPendingSyncNotes()) {
+                if (!isStillSameUser()) return null
                 val d = sn.toDomain()
                 val fId = if (d.folder.isNotBlank()) ensureRemoteFolderId(session.accessToken, session.user.id, d.folder) else null
                 restClient.upsertNote(session.accessToken, session.user.id, d, fId)

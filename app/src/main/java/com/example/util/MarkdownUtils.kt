@@ -25,6 +25,7 @@ sealed interface MdBlock {
     data class NumberedItem(val number: String, val text: String) : MdBlock
     data class TaskItem(val lineIndex: Int, val checked: Boolean, val text: String) : MdBlock
     data class Image(val alt: String, val uri: String) : MdBlock
+    data object BlankLine : MdBlock
 }
 
 object MarkdownUtils {
@@ -112,6 +113,7 @@ object MarkdownUtils {
     }
 
     fun parseBlocks(src: String): List<MdBlock> {
+        if (src.isBlank()) return emptyList()
         val lines = src.split('\n')
         val out = ArrayList<MdBlock>(lines.size.coerceAtMost(64))
         var i = 0
@@ -159,6 +161,8 @@ object MarkdownUtils {
             }
             if (l.isNotBlank()) {
                 out.add(MdBlock.Paragraph(l))
+            } else {
+                out.add(MdBlock.BlankLine)
             }
             i++
         }
@@ -302,22 +306,63 @@ object MarkdownUtils {
             return TextFieldValue(newText, TextRange(lineStart + replaced.length))
         }
 
+        fun toggleWrap(marker: String, placeholder: String = "teks"): TextFieldValue {
+            val mLen = marker.length
+            // Case 1: Selected text itself starts and ends with marker
+            if (sel.length >= mLen * 2 && sel.startsWith(marker) && sel.endsWith(marker)) {
+                val inner = sel.substring(mLen, sel.length - mLen)
+                val newText = text.substring(0, s) + inner + text.substring(e)
+                return TextFieldValue(newText, TextRange(s, s + inner.length))
+            }
+            // Case 2: Selection/cursor sits right inside marker...marker
+            if (s >= mLen && e + mLen <= text.length &&
+                text.substring(s - mLen, s) == marker &&
+                text.substring(e, e + mLen) == marker
+            ) {
+                val newText = text.substring(0, s - mLen) + sel + text.substring(e + mLen)
+                val newStart = s - mLen
+                return TextFieldValue(newText, TextRange(newStart, newStart + sel.length))
+            }
+            return wrap(marker, marker, placeholder)
+        }
+
         return when (kind) {
-            FormatKind.BOLD -> wrap("**")
-            FormatKind.ITALIC -> wrap("*")
+            FormatKind.BOLD -> toggleWrap("**", "teks tebal")
+            FormatKind.ITALIC -> toggleWrap("*", "teks miring")
             FormatKind.CODE -> if (sel.contains('\n')) wrap("```\n", "\n```") else wrap("`")
             FormatKind.LINK -> {
-                val label = sel.ifEmpty { "teks" }
+                val label = sel.ifEmpty { "tautan" }
                 val insert = "[$label](https://)"
                 val newText = text.substring(0, s) + insert + text.substring(e)
-                val urlStart = s + label.length + 3
-                TextFieldValue(newText, TextRange(urlStart, urlStart + 8))
+                // Place cursor right after "https://" so typing a domain preserves the scheme
+                val urlEnd = s + label.length + 11
+                TextFieldValue(newText, TextRange(urlEnd))
             }
             FormatKind.HEADING -> prefixLines("## ")
             FormatKind.LIST -> prefixLines("- ")
             FormatKind.TASK -> prefixLines("- [ ] ")
             FormatKind.QUOTE -> prefixLines("> ")
         }
+    }
+
+    /** Formats a validated Markdown link with an automatic https:// scheme if omitted. */
+    fun buildMarkdownLink(value: TextFieldValue, rawLabel: String, rawUrl: String): TextFieldValue {
+        val text = value.text
+        val s = value.selection.min.coerceIn(0, text.length)
+        val e = value.selection.max.coerceIn(0, text.length)
+        val trimmedUrl = rawUrl.trim()
+        val normalizedUrl = when {
+            trimmedUrl.isEmpty() -> "https://"
+            trimmedUrl.startsWith("https://", ignoreCase = true) -> trimmedUrl
+            trimmedUrl.startsWith("http://", ignoreCase = true) -> "https://" + trimmedUrl.substring(7)
+            else -> "https://$trimmedUrl"
+        }
+        val label = rawLabel.trim().ifEmpty {
+            text.substring(s, e).trim().ifEmpty { normalizedUrl.removePrefix("https://").ifBlank { "tautan" } }
+        }
+        val insert = "[$label]($normalizedUrl)"
+        val newText = text.substring(0, s) + insert + text.substring(e)
+        return TextFieldValue(newText, TextRange(s + insert.length))
     }
 
     /** Handles Enter key list auto-continuation inside Markdown lists and checklists. */

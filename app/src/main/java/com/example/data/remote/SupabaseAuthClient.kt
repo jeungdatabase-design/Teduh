@@ -45,6 +45,7 @@ class SupabaseAuthClient(
             .buildUpon()
             .appendQueryParameter("provider", "google")
             .appendQueryParameter("redirect_to", redirectUri)
+            .appendQueryParameter("prompt", "select_account")
             .appendQueryParameter("code_challenge", challenge)
             .appendQueryParameter("code_challenge_method", "S256")
             .build()

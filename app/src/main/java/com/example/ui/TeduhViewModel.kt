@@ -101,8 +101,11 @@ data class NoteListGroup(
 )
 
 data class EditorInputState(
+    val noteId: String? = null,
     val title: String = "",
     val body: TextFieldValue = TextFieldValue(""),
+    val titleRevision: Int = 0,
+    val bodyRevision: Int = 0,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false
 )
@@ -219,6 +222,14 @@ class TeduhViewModel(
     private var sealJob: Job? = null
     private var settingsPushJob: Job? = null
     private var aiJob: Job? = null
+
+    // Plain mutable snapshots keep typing 100% synchronous without StateFlow round-trips
+    @Volatile
+    private var latestTitle: String = ""
+    @Volatile
+    private var latestBody: TextFieldValue = TextFieldValue("")
+    private var titleRev: Int = 0
+    private var bodyRev: Int = 0
 
     // Undo/redo history (up to 120 snapshots with typing burst coalescing)
     private var histNoteId: String? = null
@@ -340,7 +351,8 @@ class TeduhViewModel(
         initialValue = TeduhUiState(prefs = repository.loadUserPrefs())
     )
 
-    fun currentEditorBodyText(): String = _editorState.value.body.text
+    fun currentEditorBodyText(): String = latestBody.text
+    fun currentEditorBodyValue(): TextFieldValue = latestBody
 
     private fun initLocalState(): LocalSessionState {
         val prefs = repository.loadUserPrefs()
@@ -377,7 +389,6 @@ class TeduhViewModel(
             if (session != null) {
                 syncNow()
             } else {
-                repository.purgeExpiredTrashAndSeedIfNeeded()
                 localState.update { it.copy(syncStatus = SyncStatus.LOCAL) }
             }
         }
@@ -456,24 +467,14 @@ class TeduhViewModel(
         if (!code.isNullOrBlank()) {
             if (code == lastHandledAuthCode) return
             lastHandledAuthCode = code
+            val previousUserId = localState.value.user?.id
             isExchangingAuth = true
             localState.update { it.copy(isAuthBusy = true, authError = "") }
             viewModelScope.launch {
                 repository.completeGoogleOAuth(code)
                     .onSuccess { session ->
                         isExchangingAuth = false
-                        localState.update {
-                            it.copy(
-                                showLoginGate = false,
-                                isAuthBusy = false,
-                                authError = "",
-                                user = session.user,
-                                isLocalMode = false,
-                                syncStatus = SyncStatus.SYNCING
-                            )
-                        }
-                        toast("Berhasil masuk sebagai ${session.user.displayName}")
-                        syncNow()
+                        onAccountSignedIn(session.user, accountChanged = previousUserId != session.user.id)
                     }
                     .onFailure { e ->
                         isExchangingAuth = false
@@ -494,24 +495,14 @@ class TeduhViewModel(
         if (!accessToken.isNullOrBlank() && !refreshToken.isNullOrBlank()) {
             val expiresIn = fragment["expires_in"]?.toLongOrNull() ?: 3600L
             val expiresAt = (System.currentTimeMillis() / 1000L) + expiresIn
+            val previousUserId = localState.value.user?.id
             isExchangingAuth = true
             localState.update { it.copy(isAuthBusy = true, authError = "") }
             viewModelScope.launch {
                 repository.completeGoogleOAuthWithTokens(accessToken, refreshToken, expiresAt)
                     .onSuccess { session ->
                         isExchangingAuth = false
-                        localState.update {
-                            it.copy(
-                                showLoginGate = false,
-                                isAuthBusy = false,
-                                authError = "",
-                                user = session.user,
-                                isLocalMode = false,
-                                syncStatus = SyncStatus.SYNCING
-                            )
-                        }
-                        toast("Berhasil masuk sebagai ${session.user.displayName}")
-                        syncNow()
+                        onAccountSignedIn(session.user, accountChanged = previousUserId != session.user.id)
                     }
                     .onFailure { e ->
                         isExchangingAuth = false
@@ -534,6 +525,57 @@ class TeduhViewModel(
                 authError = "Kode login tidak ditemukan. Silakan coba masuk lagi."
             )
         }
+    }
+
+    private fun onAccountSignedIn(user: SupabaseUser, accountChanged: Boolean) {
+        if (accountChanged) {
+            cancelAllBackgroundJobs()
+            unlockedKeys.clear()
+            histNoteId = null
+            histStack.clear()
+            histIndex = 0
+            lastSyncAtMs = 0L
+            _aiState.value = AiPanelState.Hidden
+            latestTitle = ""
+            latestBody = TextFieldValue("")
+            titleRev++
+            bodyRev++
+            _editorState.value = EditorInputState(
+                noteId = null,
+                title = "",
+                body = latestBody,
+                titleRevision = titleRev,
+                bodyRevision = bodyRev,
+                canUndo = false,
+                canRedo = false
+            )
+        }
+        val freshPrefs = repository.loadUserPrefs()
+        val freshReminders = repository.loadReminders()
+        soundEngine.setVolume(freshPrefs.soundVolume)
+        localState.update {
+            it.copy(
+                showLoginGate = false,
+                isAuthBusy = false,
+                authError = "",
+                user = user,
+                isLocalMode = false,
+                prefs = freshPrefs,
+                reminders = freshReminders,
+                filter = if (accountChanged) NoteFilter.All else it.filter,
+                searchQuery = if (accountChanged) "" else it.searchQuery,
+                selectedNoteId = if (accountChanged) null else it.selectedNoteId,
+                selectedIds = if (accountChanged) emptySet() else it.selectedIds,
+                isEditorOpenOnCompact = if (accountChanged) false else it.isEditorOpenOnCompact,
+                isPreviewMode = false,
+                isFocusMode = false,
+                unlockedIds = if (accountChanged) emptySet() else it.unlockedIds,
+                syncStatus = SyncStatus.SYNCING,
+                isSyncing = false
+            )
+        }
+        toast("Berhasil masuk sebagai ${user.displayName}")
+        syncNow()
     }
 
     fun openLoginFromApp() {
@@ -597,27 +639,64 @@ class TeduhViewModel(
     fun confirmLogout() {
         viewModelScope.launch {
             dismissDialog()
-            flushPendingSave()
+            // Flush current user's pending edit synchronously BEFORE wiping local DB & session
+            flushPendingSaveSuspend()
+            cancelAllBackgroundJobs()
+            stopAmbientSound()
             repository.signOut()
             unlockedKeys.clear()
+            histNoteId = null
+            histStack.clear()
+            histIndex = 0
+            lastSyncAtMs = 0L
             lastHandledAuthCode = null
             isExchangingAuth = false
             authBusyResetJob?.cancel()
             repository.isLocalModeChosen = false
+            _aiState.value = AiPanelState.Hidden
+            latestTitle = ""
+            latestBody = TextFieldValue("")
+            titleRev++
+            bodyRev++
+            _editorState.value = EditorInputState(
+                noteId = null,
+                title = "",
+                body = latestBody,
+                titleRevision = titleRev,
+                bodyRevision = bodyRev,
+                canUndo = false,
+                canRedo = false
+            )
             localState.update {
                 it.copy(
                     user = null,
                     isLocalMode = false,
                     showLoginGate = true,
+                    prefs = UserPrefs(),
+                    filter = NoteFilter.All,
+                    searchQuery = "",
                     unlockedIds = emptySet(),
+                    reminders = emptyMap(),
                     selectedNoteId = null,
+                    selectedIds = emptySet(),
                     isEditorOpenOnCompact = false,
+                    isPreviewMode = false,
+                    isFocusMode = false,
+                    isSyncing = false,
                     syncStatus = SyncStatus.LOCAL,
                     authError = ""
                 )
             }
             toast("Berhasil keluar")
         }
+    }
+
+    private fun cancelAllBackgroundJobs() {
+        saveJob?.cancel(); saveJob = null
+        cloudPushJob?.cancel(); cloudPushJob = null
+        sealJob?.cancel(); sealJob = null
+        settingsPushJob?.cancel(); settingsPushJob = null
+        aiJob?.cancel(); aiJob = null
     }
 
     /* ---------------- Navigation & Filters ---------------- */
@@ -669,9 +748,16 @@ class TeduhViewModel(
             repository.saveNoteLocal(note)
             resetHistory(note.id, note.body)
             _aiState.value = AiPanelState.Hidden
+            latestTitle = note.title
+            latestBody = TextFieldValue(note.body, TextRange(note.body.length))
+            titleRev++
+            bodyRev++
             _editorState.value = EditorInputState(
-                title = note.title,
-                body = TextFieldValue(note.body, TextRange(note.body.length)),
+                noteId = note.id,
+                title = latestTitle,
+                body = latestBody,
+                titleRevision = titleRev,
+                bodyRevision = bodyRev,
                 canUndo = false,
                 canRedo = false
             )
@@ -703,9 +789,16 @@ class TeduhViewModel(
         val openInPreview = !startEditing && (note.isLocked || bodyText.isNotBlank())
         resetHistory(note.id, bodyText)
         _aiState.value = AiPanelState.Hidden
+        latestTitle = note.title
+        latestBody = TextFieldValue(bodyText, TextRange(bodyText.length))
+        titleRev++
+        bodyRev++
         _editorState.value = EditorInputState(
-            title = note.title,
-            body = TextFieldValue(bodyText, TextRange(bodyText.length)),
+            noteId = note.id,
+            title = latestTitle,
+            body = latestBody,
+            titleRevision = titleRev,
+            bodyRevision = bodyRev,
             canUndo = false,
             canRedo = false
         )
@@ -719,64 +812,69 @@ class TeduhViewModel(
         }
     }
 
+    /** Called on every title keystroke: updates local snapshot & schedules debounced save with zero StateFlow churn. */
     fun onTitleChanged(newTitle: String) {
         val note = selectedNoteFast() ?: return
         if (note.isTrashed) return
         val sanitized = newTitle.take(200)
-        _editorState.update { it.copy(title = sanitized) }
-        val updated = note.copy(title = sanitized, updated = System.currentTimeMillis())
-        scheduleSave(updated)
+        if (sanitized == latestTitle) return
+        latestTitle = sanitized
+        scheduleSave(note.copy(title = sanitized, updated = System.currentTimeMillis()))
     }
 
-    fun onBodyChanged(rawNewValue: TextFieldValue) {
+    /** Called on every body keystroke: zero StateFlow emission, zero widget IPC, debounced Room/cloud writes. */
+    fun onBodyChanged(newValue: TextFieldValue, pushToEditor: Boolean = false) {
         val note = selectedNoteFast() ?: return
         if (note.isTrashed) return
         val closed = note.isLocked && note.id !in unlockedKeys
         if (closed) return
 
-        val oldVal = _editorState.value.body
-        val finalVal = if (note.type == NoteType.MD) {
-            MarkdownUtils.handleEnterContinuation(oldVal, rawNewValue) ?: rawNewValue
-        } else {
-            rawNewValue
-        }
+        val oldVal = latestBody
+        val textChanged = newValue.text != oldVal.text
+        latestBody = newValue
 
-        val textChanged = finalVal.text != oldVal.text
-        _editorState.update { it.copy(body = finalVal) }
+        if (pushToEditor) {
+            bodyRev++
+            _editorState.update {
+                it.copy(
+                    noteId = note.id,
+                    body = newValue,
+                    bodyRevision = bodyRev
+                )
+            }
+        }
         if (!textChanged) return
 
-        recordHistory(note.id, finalVal.text, finalVal.text.length - oldVal.text.length)
+        recordHistory(note.id, newValue.text, newValue.text.length - oldVal.text.length)
 
         if (note.isLocked) {
             val uk = unlockedKeys[note.id] ?: return
-            unlockedKeys[note.id] = uk.copy(body = finalVal.text)
-            setSyncStatusIfChanged(if (hasSession()) SyncStatus.SAVING else SyncStatus.LOCAL)
+            unlockedKeys[note.id] = uk.copy(body = newValue.text)
             sealJob?.cancel()
             val noteId = note.id
             sealJob = viewModelScope.launch {
-                delay(500L)
+                delay(900L)
                 val current = derivedNotesFlow.value.allNotes.firstOrNull { it.id == noteId } ?: return@launch
                 val key = unlockedKeys[noteId] ?: return@launch
                 val newLock = withContext(Dispatchers.Default) {
                     NoteCrypto.seal(key.keyBytes, key.salt, key.body)
                 }
-                val sealedNote = current.copy(lock = newLock, body = "", updated = System.currentTimeMillis())
-                repository.saveNoteLocal(sealedNote)
+                val sealedNote = current.copy(title = latestTitle, lock = newLock, body = "", updated = System.currentTimeMillis())
+                repository.saveNoteLocal(sealedNote, notifyWidget = false)
                 scheduleCloudPush(sealedNote)
             }
         } else {
-            val updated = note.copy(body = finalVal.text, updated = System.currentTimeMillis())
-            scheduleSave(updated)
+            scheduleSave(note.copy(title = latestTitle, body = newValue.text, updated = System.currentTimeMillis()))
         }
     }
 
     fun toggleTaskCheckbox(lineIndex: Int, checked: Boolean) {
         val note = selectedNoteFast() ?: return
         if (note.isTrashed) return
-        val currentText = _editorState.value.body.text
+        val currentText = latestBody.text
         val nextText = MarkdownUtils.toggleTaskLine(currentText, lineIndex, checked)
         val nextVal = TextFieldValue(nextText, TextRange(nextText.length))
-        onBodyChanged(nextVal)
+        onBodyChanged(nextVal, pushToEditor = true)
     }
 
     fun applyMarkdownFormat(kind: FormatKind) {
@@ -785,19 +883,30 @@ class TeduhViewModel(
         if (localState.value.isPreviewMode) {
             localState.update { it.copy(isPreviewMode = false) }
         }
-        val formatted = MarkdownUtils.applyFormat(_editorState.value.body, kind)
+        val formatted = MarkdownUtils.applyFormat(latestBody, kind)
         histTimestamp = 0L
-        onBodyChanged(formatted)
+        onBodyChanged(formatted, pushToEditor = true)
+    }
+
+    fun insertMarkdownLink(label: String, url: String) {
+        val note = selectedNoteFast() ?: return
+        if (note.isTrashed) return
+        if (localState.value.isPreviewMode) {
+            localState.update { it.copy(isPreviewMode = false) }
+        }
+        val linked = MarkdownUtils.buildMarkdownLink(latestBody, label, url)
+        histTimestamp = 0L
+        onBodyChanged(linked, pushToEditor = true)
     }
 
     fun insertAtCursor(snippet: String) {
         val note = selectedNoteFast() ?: return
         if (note.isTrashed) return
-        val cur = _editorState.value.body
+        val cur = latestBody
         val s = cur.selection.min.coerceIn(0, cur.text.length)
         val e = cur.selection.max.coerceIn(0, cur.text.length)
         val newText = cur.text.substring(0, s) + snippet + cur.text.substring(e)
-        onBodyChanged(TextFieldValue(newText, TextRange(s + snippet.length)))
+        onBodyChanged(TextFieldValue(newText, TextRange(s + snippet.length)), pushToEditor = true)
     }
 
     fun insertDictatedText(targetNoteId: String?, rawSpoken: String) {
@@ -806,7 +915,7 @@ class TeduhViewModel(
         val note = selectedNoteFast() ?: return
         if (targetNoteId != null && note.id != targetNoteId) return
         if (note.isTrashed) return
-        val cur = _editorState.value.body
+        val cur = latestBody
         val s = cur.selection.min.coerceIn(0, cur.text.length)
         val e = cur.selection.max.coerceIn(0, cur.text.length)
         val leadingSpace = if (s > 0 && !cur.text[s - 1].isWhitespace()) " " else ""
@@ -814,13 +923,16 @@ class TeduhViewModel(
         val snippet = leadingSpace + spoken + trailingSpace
         val newText = cur.text.substring(0, s) + snippet + cur.text.substring(e)
         val newCursor = s + leadingSpace.length + spoken.length
-        onBodyChanged(TextFieldValue(newText, TextRange(newCursor)))
+        onBodyChanged(TextFieldValue(newText, TextRange(newCursor)), pushToEditor = true)
     }
 
     fun insertHtml5Skeleton() {
-        val cur = _editorState.value.body.text
+        val cur = latestBody.text
         if (cur.isBlank() || cur.length < 40) {
-            onBodyChanged(TextFieldValue(Templates.HTML5_SKELETON, TextRange(Templates.HTML5_SKELETON.length)))
+            onBodyChanged(
+                TextFieldValue(Templates.HTML5_SKELETON, TextRange(Templates.HTML5_SKELETON.length)),
+                pushToEditor = true
+            )
         } else {
             insertAtCursor(Templates.HTML5_SKELETON)
         }
@@ -830,8 +942,19 @@ class TeduhViewModel(
         val note = selectedNoteFast() ?: return
         if (note.isTrashed) return
         viewModelScope.launch {
-            flushPendingSave()
-            val hasBody = _editorState.value.body.text.isNotBlank()
+            flushPendingSaveSuspend()
+            val hasBody = latestBody.text.isNotBlank()
+            bodyRev++
+            titleRev++
+            _editorState.update {
+                it.copy(
+                    noteId = note.id,
+                    title = latestTitle,
+                    body = latestBody,
+                    titleRevision = titleRev,
+                    bodyRevision = bodyRev
+                )
+            }
             localState.update { it.copy(isPreviewMode = hasBody) }
             toast("Catatan tersimpan")
         }
@@ -1236,7 +1359,7 @@ class TeduhViewModel(
         val note = derivedNotesFlow.value.allNotes.firstOrNull { it.id == noteId } ?: return
         dismissDialog()
         viewModelScope.launch {
-            val plaintext = _editorState.value.body.text.ifEmpty { note.body }
+            val plaintext = latestBody.text.ifEmpty { note.body }
             val (lock, unlocked) = withContext(Dispatchers.Default) {
                 NoteCrypto.lockNew(pin, plaintext)
             }
@@ -1246,7 +1369,9 @@ class TeduhViewModel(
             val updated = note.copy(lock = lock, body = "", updated = System.currentTimeMillis())
             repository.saveNoteLocal(updated)
             scheduleCloudPush(updated)
-            _editorState.update { it.copy(body = TextFieldValue(plaintext)) }
+            latestBody = TextFieldValue(plaintext)
+            bodyRev++
+            _editorState.update { it.copy(noteId = noteId, body = latestBody, bodyRevision = bodyRev) }
             localState.update { it.copy(unlockedIds = it.unlockedIds + noteId) }
             val bioActive = bioStore?.let { it.isBiometricEnabled() && it.isBiometricAvailable() } == true
             toast(if (bioActive) "Catatan terkunci · Sidik jari siap dipakai" else "Catatan terkunci")
@@ -1265,9 +1390,13 @@ class TeduhViewModel(
                 bioStore?.saveWrappedNoteKey(noteId, unlocked.keyBytes, unlocked.salt)
                 dismissDialog()
                 resetHistory(noteId, unlocked.body)
+                latestBody = TextFieldValue(unlocked.body, TextRange(unlocked.body.length))
+                bodyRev++
                 _editorState.update {
                     it.copy(
-                        body = TextFieldValue(unlocked.body, TextRange(unlocked.body.length)),
+                        noteId = noteId,
+                        body = latestBody,
+                        bodyRevision = bodyRev,
                         canUndo = false,
                         canRedo = false
                     )
@@ -1290,9 +1419,13 @@ class TeduhViewModel(
                 unlockedKeys[noteId] = unlocked
                 dismissDialog()
                 resetHistory(noteId, unlocked.body)
+                latestBody = TextFieldValue(unlocked.body, TextRange(unlocked.body.length))
+                bodyRev++
                 _editorState.update {
                     it.copy(
-                        body = TextFieldValue(unlocked.body, TextRange(unlocked.body.length)),
+                        noteId = noteId,
+                        body = latestBody,
+                        bodyRevision = bodyRev,
                         canUndo = false,
                         canRedo = false
                     )
@@ -1339,7 +1472,9 @@ class TeduhViewModel(
         closeSheet()
         flushPendingSave()
         unlockedKeys.remove(note.id)
-        _editorState.update { it.copy(body = TextFieldValue(""), canUndo = false, canRedo = false) }
+        latestBody = TextFieldValue("")
+        bodyRev++
+        _editorState.update { it.copy(noteId = note.id, body = latestBody, bodyRevision = bodyRev, canUndo = false, canRedo = false) }
         localState.update {
             it.copy(
                 unlockedIds = it.unlockedIds - note.id,
@@ -1418,7 +1553,9 @@ class TeduhViewModel(
         histTimestamp = 0L
         val target = histStack[nextIdx]
         val nextVal = TextFieldValue(target, TextRange(target.length))
-        _editorState.update { it.copy(body = nextVal) }
+        latestBody = nextVal
+        bodyRev++
+        _editorState.update { it.copy(noteId = note.id, body = nextVal, bodyRevision = bodyRev) }
         updateHistoryFlags()
 
         if (note.isLocked) {
@@ -1426,17 +1563,17 @@ class TeduhViewModel(
                 unlockedKeys[note.id] = uk.copy(body = target)
                 sealJob?.cancel()
                 sealJob = viewModelScope.launch {
-                    delay(400L)
+                    delay(900L)
                     val newLock = withContext(Dispatchers.Default) {
                         NoteCrypto.seal(uk.keyBytes, uk.salt, target)
                     }
-                    val sealed = note.copy(lock = newLock, body = "", updated = System.currentTimeMillis())
-                    repository.saveNoteLocal(sealed)
+                    val sealed = note.copy(title = latestTitle, lock = newLock, body = "", updated = System.currentTimeMillis())
+                    repository.saveNoteLocal(sealed, notifyWidget = false)
                     scheduleCloudPush(sealed)
                 }
             }
         } else {
-            scheduleSave(note.copy(body = target, updated = System.currentTimeMillis()))
+            scheduleSave(note.copy(title = latestTitle, body = target, updated = System.currentTimeMillis()))
         }
     }
 
@@ -1541,6 +1678,18 @@ class TeduhViewModel(
         localState.update { it.copy(activeSound = sound) }
     }
 
+    fun stopAmbientSound() {
+        soundEngine.stop()
+        if (localState.value.activeSound != AmbientSound.OFF) {
+            localState.update { it.copy(activeSound = AmbientSound.OFF) }
+        }
+    }
+
+    override fun onCleared() {
+        soundEngine.stop()
+        super.onCleared()
+    }
+
     fun cycleAmbientSound() {
         val next = when (localState.value.activeSound) {
             AmbientSound.OFF -> AmbientSound.RAIN
@@ -1568,7 +1717,7 @@ class TeduhViewModel(
             toast("Buka kunci catatan dulu.")
             return
         }
-        val text = _editorState.value.body.text.trim()
+        val text = latestBody.text.trim()
         if (text.length < 8) {
             toast("Tulis sedikit lebih banyak dulu.")
             return
@@ -1620,13 +1769,15 @@ class TeduhViewModel(
                 val nextTitle = if (sug.title.isNotBlank()) sug.title else note.title
                 val nextTags = (note.tags + sug.tags).distinct().take(12)
                 val updated = note.copy(title = nextTitle, tags = nextTags, updated = System.currentTimeMillis())
-                _editorState.update { it.copy(title = nextTitle) }
+                latestTitle = nextTitle
+                titleRev++
+                _editorState.update { it.copy(noteId = note.id, title = nextTitle, titleRevision = titleRev) }
                 _aiState.value = AiPanelState.Hidden
                 persistImmediate(updated)
                 toast("Judul & tag diterapkan")
             }
             AiAction.PROOFREAD -> {
-                onBodyChanged(TextFieldValue(currentAi.text, TextRange(currentAi.text.length)))
+                onBodyChanged(TextFieldValue(currentAi.text, TextRange(currentAi.text.length)), pushToEditor = true)
                 _aiState.value = AiPanelState.Hidden
                 toast("Tulisan diperbarui")
             }
@@ -1636,15 +1787,15 @@ class TeduhViewModel(
                     .joinToString("\n") { line ->
                         "> ${line.removePrefix("- ").let { if (line.startsWith("- ")) "• $it" else it }}"
                     }
-                val merged = "> **Ringkasan**\n$quoted\n\n${_editorState.value.body.text}"
-                onBodyChanged(TextFieldValue(merged, TextRange(merged.length)))
+                val merged = "> **Ringkasan**\n$quoted\n\n${latestBody.text}"
+                onBodyChanged(TextFieldValue(merged, TextRange(merged.length)), pushToEditor = true)
                 _aiState.value = AiPanelState.Hidden
                 toast("Ringkasan ditambahkan")
             }
             AiAction.EXTRACT_TASKS -> {
-                val base = _editorState.value.body.text.trimEnd()
+                val base = latestBody.text.trimEnd()
                 val merged = "$base\n\n## Tindak lanjut\n${currentAi.text}\n"
-                onBodyChanged(TextFieldValue(merged, TextRange(merged.length)))
+                onBodyChanged(TextFieldValue(merged, TextRange(merged.length)), pushToEditor = true)
                 _aiState.value = AiPanelState.Hidden
                 toast("Daftar tugas ditambahkan")
             }
@@ -1692,17 +1843,17 @@ class TeduhViewModel(
 
     private fun scheduleSave(note: Note) {
         saveJob?.cancel()
-        setSyncStatusIfChanged(if (hasSession()) SyncStatus.SAVING else SyncStatus.LOCAL)
         saveJob = viewModelScope.launch {
-            delay(200L)
-            repository.saveNoteLocal(note)
+            delay(900L)
+            // Keep typing completely decoupled from AppWidgetManager IPC & UI-wide recomposition
+            repository.saveNoteLocal(note, notifyWidget = false)
             scheduleCloudPush(note)
         }
     }
 
     private fun persistImmediate(note: Note) {
         viewModelScope.launch {
-            repository.saveNoteLocal(note)
+            repository.saveNoteLocal(note, notifyWidget = true)
             scheduleCloudPush(note)
         }
     }
@@ -1714,8 +1865,8 @@ class TeduhViewModel(
         }
         cloudPushJob?.cancel()
         cloudPushJob = viewModelScope.launch {
+            delay(2500L)
             setSyncStatusIfChanged(SyncStatus.SAVING)
-            delay(450L)
             val status = repository.pushNoteToCloud(note)
             setSyncStatusIfChanged(status)
         }
@@ -1735,28 +1886,42 @@ class TeduhViewModel(
         if (note.isTrashed) return
         saveJob?.cancel()
         sealJob?.cancel()
-        val title = _editorState.value.title
-        val bodyText = _editorState.value.body.text
+        val title = latestTitle
+        val bodyText = latestBody.text
         viewModelScope.launch {
-            if (note.isLocked) {
-                val uk = unlockedKeys[note.id] ?: return@launch
-                val lock = withContext(Dispatchers.Default) {
-                    NoteCrypto.seal(uk.keyBytes, uk.salt, bodyText)
-                }
-                val updated = note.copy(title = title, lock = lock, body = "", updated = System.currentTimeMillis())
-                repository.saveNoteLocal(updated)
-                if (hasSession()) {
-                    val status = repository.pushNoteToCloud(updated)
-                    setSyncStatusIfChanged(status)
-                }
-            } else if (note.title != title || note.body != bodyText) {
-                val updated = note.copy(title = title, body = bodyText, updated = System.currentTimeMillis())
-                repository.saveNoteLocal(updated)
-                if (hasSession()) {
-                    val status = repository.pushNoteToCloud(updated)
-                    setSyncStatusIfChanged(status)
-                }
+            flushPendingSaveInternal(note, title, bodyText)
+        }
+    }
+
+    private suspend fun flushPendingSaveSuspend() {
+        val note = selectedNoteFast() ?: return
+        if (note.isTrashed) return
+        saveJob?.cancel()
+        sealJob?.cancel()
+        flushPendingSaveInternal(note, latestTitle, latestBody.text)
+    }
+
+    private suspend fun flushPendingSaveInternal(note: Note, title: String, bodyText: String) {
+        if (note.isLocked) {
+            val uk = unlockedKeys[note.id] ?: return
+            val lock = withContext(Dispatchers.Default) {
+                NoteCrypto.seal(uk.keyBytes, uk.salt, bodyText)
             }
+            val updated = note.copy(title = title, lock = lock, body = "", updated = System.currentTimeMillis())
+            repository.saveNoteLocal(updated, notifyWidget = true)
+            if (hasSession()) {
+                val status = repository.pushNoteToCloud(updated)
+                setSyncStatusIfChanged(status)
+            }
+        } else if (note.title != title || note.body != bodyText) {
+            val updated = note.copy(title = title, body = bodyText, updated = System.currentTimeMillis())
+            repository.saveNoteLocal(updated, notifyWidget = true)
+            if (hasSession()) {
+                val status = repository.pushNoteToCloud(updated)
+                setSyncStatusIfChanged(status)
+            }
+        } else {
+            repository.notifyWidgetRefresh()
         }
     }
 

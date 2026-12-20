@@ -36,6 +36,16 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         viewModel.flushPendingSave()
+        if (!isChangingConfigurations) {
+            viewModel.stopAmbientSound()
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing || !isChangingConfigurations) {
+            viewModel.stopAmbientSound()
+        }
+        super.onDestroy()
     }
 
     private fun handleIncomingIntent(intent: Intent?) {

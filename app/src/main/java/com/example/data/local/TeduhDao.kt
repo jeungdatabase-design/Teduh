@@ -82,4 +82,16 @@ interface TeduhDao {
 
     @Query("DELETE FROM deleted_notes WHERE id = :id")
     suspend fun clearPendingDelete(id: String)
+
+    @Query("DELETE FROM notes")
+    suspend fun clearAllNotes()
+
+    @Query("DELETE FROM folders")
+    suspend fun clearAllFolders()
+
+    @Query("DELETE FROM deleted_notes")
+    suspend fun clearAllPendingDeletes()
+
+    @Query("DELETE FROM folders WHERE name IN (:names)")
+    suspend fun deleteFoldersByNames(names: List<String>)
 }

@@ -2,6 +2,8 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -14,7 +16,6 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.app.ActivityCompat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
@@ -25,7 +26,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.Locale
 
 private const val ERROR_SERVER_DISCONNECTED = 11
@@ -36,10 +40,17 @@ private const val ERROR_TOO_MANY_REQUESTS = 10
 
 private const val FINALIZE_TIMEOUT_MS = 1500L
 private const val END_OF_SPEECH_TIMEOUT_MS = 1800L
+private const val POST_PERMISSION_START_DELAY_MS = 350L
 
 enum class MicPermissionDialogMode {
     REQUEST,
     OPEN_SETTINGS
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 @Stable
@@ -72,8 +83,11 @@ fun rememberDictationController(
     onToast: (String) -> Unit
 ): DictationController {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
+    val latestContext by rememberUpdatedState(context)
+    val latestLifecycleOwner by rememberUpdatedState(lifecycleOwner)
     val latestNoteId by rememberUpdatedState(currentNoteId)
     val latestCanDictate by rememberUpdatedState(canDictateHere)
     val latestOnCommit by rememberUpdatedState(onCommitText)
@@ -95,16 +109,30 @@ fun rememberDictationController(
             var hasReceivedReady: Boolean = false
             var finalized: Boolean = false
             var cancelled: Boolean = false
+            var disposed: Boolean = false
             var fallbackLaunched: Boolean = false
             var usedDefaultLocaleFallback: Boolean = false
             var timeoutRunnable: Runnable? = null
+            var startRunnable: Runnable? = null
+            var destroyRunnable: Runnable? = null
 
             fun clearTimeout() {
                 timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                 timeoutRunnable = null
             }
 
-            fun destroyRecognizer() {
+            fun clearPendingStart() {
+                startRunnable?.let { mainHandler.removeCallbacks(it) }
+                startRunnable = null
+            }
+
+            fun clearPendingDestroy() {
+                destroyRunnable?.let { mainHandler.removeCallbacks(it) }
+                destroyRunnable = null
+            }
+
+            fun destroyRecognizerImmediate() {
+                clearPendingDestroy()
                 val sr = activeRecognizer
                 activeRecognizer = null
                 if (sr != null) {
@@ -112,6 +140,25 @@ fun rememberDictationController(
                     runCatching { sr.cancel() }
                     runCatching { sr.destroy() }
                 }
+            }
+
+            /**
+             * Tears down SpeechRecognizer on the next main-looper tick so we never destroy
+             * the recognizer re-entrantly inside one of its own RecognitionListener callbacks
+             * (which can trigger NPE/DeadObjectException crashes on Android 12–16).
+             */
+            fun scheduleDestroyRecognizer() {
+                val sr = activeRecognizer ?: return
+                activeRecognizer = null
+                runCatching { sr.setRecognitionListener(null) }
+                clearPendingDestroy()
+                val r = Runnable {
+                    destroyRunnable = null
+                    runCatching { sr.cancel() }
+                    runCatching { sr.destroy() }
+                }
+                destroyRunnable = r
+                mainHandler.post(r)
             }
         }
     }
@@ -123,17 +170,29 @@ fun rememberDictationController(
         rmsLevel = 0f
     }
 
+    fun isHostAliveAndStarted(): Boolean {
+        if (sessionState.disposed) return false
+        val activity = latestContext.findActivity()
+        if (activity != null && (activity.isFinishing || activity.isDestroyed)) return false
+        return latestLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)
+    }
+
     fun commitTextIfAllowed(targetId: String?, rawText: String): Boolean {
         val cleaned = rawText.trim()
         if (cleaned.isEmpty()) return false
         if (targetId != null && latestNoteId != targetId) return false
-        latestOnCommit(targetId, cleaned)
+        runCatching { latestOnCommit(targetId, cleaned) }
         return true
     }
 
-    fun finishSessionAndDestroy() {
+    fun finishSessionAndDestroy(deferDestroy: Boolean) {
         sessionState.clearTimeout()
-        sessionState.destroyRecognizer()
+        sessionState.clearPendingStart()
+        if (deferDestroy) {
+            sessionState.scheduleDestroyRecognizer()
+        } else {
+            sessionState.destroyRecognizerImmediate()
+        }
         resetUiState()
     }
 
@@ -162,11 +221,13 @@ fun rememberDictationController(
         sessionState.fallbackLaunched = false
         resetUiState()
         if (result.resultCode == Activity.RESULT_OK) {
-            val spoken = result.data
-                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                ?.firstOrNull()
-                ?.trim()
-                .orEmpty()
+            val spoken = runCatching {
+                result.data
+                    ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+            }.getOrDefault("")
             if (!commitTextIfAllowed(targetId, spoken)) {
                 latestOnToast("Suara tidak terdengar jelas, coba lagi.")
             }
@@ -174,9 +235,10 @@ fun rememberDictationController(
     }
 
     fun launchSystemFallback(targetId: String?) {
-        if (sessionState.fallbackLaunched) return
+        if (sessionState.fallbackLaunched || !isHostAliveAndStarted()) return
         sessionState.clearTimeout()
-        sessionState.destroyRecognizer()
+        sessionState.clearPendingStart()
+        sessionState.scheduleDestroyRecognizer()
         resetUiState()
         sessionState.fallbackLaunched = true
         sessionState.fallbackTargetNoteId = targetId
@@ -190,7 +252,6 @@ fun rememberDictationController(
         runCatching {
             fallbackLauncher.launch(intent)
         }.onFailure {
-            // Try once without explicit language tag in case id-ID isn't supported by the recognizer app
             val genericIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PROMPT, "Bicara untuk menulis catatan…")
@@ -208,11 +269,11 @@ fun rememberDictationController(
     fun scheduleFinalizeTimeout(sessionId: Int, delayMs: Long) {
         sessionState.clearTimeout()
         val runnable = Runnable {
-            if (sessionState.sessionId != sessionId || sessionState.finalized || sessionState.cancelled) return@Runnable
+            if (sessionState.disposed || sessionState.sessionId != sessionId || sessionState.finalized || sessionState.cancelled) return@Runnable
             sessionState.finalized = true
             val pending = sessionState.lastPartial
             val targetId = sessionState.targetNoteId
-            finishSessionAndDestroy()
+            finishSessionAndDestroy(deferDestroy = false)
             if (!commitTextIfAllowed(targetId, pending)) {
                 latestOnToast("Tidak ada suara terdeteksi.")
             }
@@ -221,20 +282,36 @@ fun rememberDictationController(
         mainHandler.postDelayed(runnable, delayMs)
     }
 
-    lateinit var startInAppSession: (useDefaultLocale: Boolean) -> Unit
+    lateinit var startInAppSession: (useDefaultLocale: Boolean, delayMs: Long) -> Unit
 
-    startInAppSession = { useDefaultLocale ->
-        mainHandler.post {
-            if (!latestCanDictate || latestNoteId == null) return@post
+    startInAppSession = { useDefaultLocale, delayMs ->
+        sessionState.clearPendingStart()
+        val runnable = Runnable {
+            sessionState.startRunnable = null
+            if (!isHostAliveAndStarted()) return@Runnable
+            if (!latestCanDictate || latestNoteId == null) return@Runnable
 
-            val available = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+            val ctx = latestContext
+            val hasMic = runCatching {
+                ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+            }.getOrDefault(false)
+            if (!hasMic) {
+                latestOnToast("Izin mikrofon belum aktif.")
+                return@Runnable
+            }
+
+            // Re-check recognition availability safely on main thread after permission settles
+            val available = runCatching {
+                SpeechRecognizer.isRecognitionAvailable(ctx.applicationContext)
+            }.getOrDefault(false)
             if (!available) {
                 launchSystemFallback(latestNoteId)
-                return@post
+                return@Runnable
             }
 
             sessionState.clearTimeout()
-            sessionState.destroyRecognizer()
+            sessionState.destroyRecognizerImmediate()
 
             val newSessionId = sessionState.sessionId + 1
             sessionState.sessionId = newSessionId
@@ -245,153 +322,166 @@ fun rememberDictationController(
             sessionState.cancelled = false
             sessionState.usedDefaultLocaleFallback = useDefaultLocale
 
-            val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull()
+            val recognizerHost = ctx.findActivity() ?: ctx.applicationContext
+            val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(recognizerHost) }.getOrNull()
+                ?: runCatching { SpeechRecognizer.createSpeechRecognizer(ctx.applicationContext) }.getOrNull()
             if (sr == null) {
                 launchSystemFallback(latestNoteId)
-                return@post
+                return@Runnable
             }
             sessionState.activeRecognizer = sr
 
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    if (sessionState.sessionId != newSessionId || sessionState.cancelled) return
-                    sessionState.hasReceivedReady = true
-                    isListening = true
-                    isProcessing = false
-                }
-
-                override fun onBeginningOfSpeech() {
-                    if (sessionState.sessionId != newSessionId || sessionState.cancelled) return
-                    isListening = true
-                    isProcessing = false
-                }
-
-                override fun onRmsChanged(rmsdB: Float) {
-                    if (sessionState.sessionId != newSessionId || sessionState.cancelled || isProcessing) return
-                    val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                    rmsLevel = normalized
-                }
-
-                override fun onBufferReceived(buffer: ByteArray?) {}
-
-                override fun onEndOfSpeech() {
-                    if (sessionState.sessionId != newSessionId || sessionState.finalized || sessionState.cancelled) return
-                    isProcessing = true
-                    rmsLevel = 0f
-                    scheduleFinalizeTimeout(newSessionId, END_OF_SPEECH_TIMEOUT_MS)
-                }
-
-                override fun onError(error: Int) {
-                    if (sessionState.sessionId != newSessionId || sessionState.finalized || sessionState.cancelled) return
-                    sessionState.clearTimeout()
-
-                    // Never lose already captured partial words if recognition ends with a recoverable error
-                    val savedPartial = sessionState.lastPartial
-                    val targetId = sessionState.targetNoteId
-                    if (savedPartial.isNotBlank() && (
-                            isProcessing ||
-                                error == SpeechRecognizer.ERROR_NO_MATCH ||
-                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                                error == SpeechRecognizer.ERROR_CLIENT ||
-                                error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
-                            )
-                    ) {
-                        sessionState.finalized = true
-                        finishSessionAndDestroy()
-                        commitTextIfAllowed(targetId, savedPartial)
-                        return
+            val listenerResult = runCatching {
+                sr.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        if (sessionState.disposed || sessionState.sessionId != newSessionId || sessionState.cancelled) return
+                        sessionState.hasReceivedReady = true
+                        isListening = true
+                        isProcessing = false
                     }
 
-                    // If id-ID isn't supported/available on this recognizer, retry once with device default locale
-                    if (!sessionState.usedDefaultLocaleFallback && (
-                            error == ERROR_LANGUAGE_NOT_SUPPORTED ||
-                                error == ERROR_LANGUAGE_UNAVAILABLE
-                            )
-                    ) {
-                        sessionState.finalized = true
-                        finishSessionAndDestroy()
-                        startInAppSession(true)
-                        return
+                    override fun onBeginningOfSpeech() {
+                        if (sessionState.disposed || sessionState.sessionId != newSessionId || sessionState.cancelled) return
+                        isListening = true
+                        isProcessing = false
                     }
 
-                    // If recognizer failed before mic was even ready, fall back to the system voice dialog
-                    val shouldFallbackToDialog = !sessionState.hasReceivedReady && (
-                        error == SpeechRecognizer.ERROR_CLIENT ||
-                            error == SpeechRecognizer.ERROR_SERVER ||
-                            error == ERROR_SERVER_DISCONNECTED ||
-                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                            error == SpeechRecognizer.ERROR_AUDIO ||
-                            error == ERROR_TOO_MANY_REQUESTS ||
-                            error == ERROR_LANGUAGE_NOT_SUPPORTED ||
-                            error == ERROR_LANGUAGE_UNAVAILABLE ||
-                            error == ERROR_CANNOT_CHECK_SUPPORT
-                        )
-
-                    sessionState.finalized = true
-                    finishSessionAndDestroy()
-
-                    if (shouldFallbackToDialog) {
-                        launchSystemFallback(targetId)
-                        return
+                    override fun onRmsChanged(rmsdB: Float) {
+                        if (sessionState.disposed || sessionState.sessionId != newSessionId || sessionState.cancelled || isProcessing) return
+                        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                        rmsLevel = normalized
                     }
 
-                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                        val activity = context as? Activity
-                        val canShowRationale = activity != null &&
-                            ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)
-                        permissionDialogMode = if (canShowRationale) {
-                            MicPermissionDialogMode.REQUEST
-                        } else {
-                            MicPermissionDialogMode.OPEN_SETTINGS
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+
+                    override fun onEndOfSpeech() {
+                        if (sessionState.disposed || sessionState.sessionId != newSessionId || sessionState.finalized || sessionState.cancelled) return
+                        isProcessing = true
+                        rmsLevel = 0f
+                        scheduleFinalizeTimeout(newSessionId, END_OF_SPEECH_TIMEOUT_MS)
+                    }
+
+                    override fun onError(error: Int) {
+                        if (sessionState.disposed || sessionState.sessionId != newSessionId || sessionState.finalized || sessionState.cancelled) return
+                        sessionState.clearTimeout()
+
+                        val savedPartial = sessionState.lastPartial
+                        val targetId = sessionState.targetNoteId
+                        if (savedPartial.isNotBlank() && (
+                                isProcessing ||
+                                    error == SpeechRecognizer.ERROR_NO_MATCH ||
+                                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                                    error == SpeechRecognizer.ERROR_CLIENT ||
+                                    error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                                )
+                        ) {
+                            sessionState.finalized = true
+                            finishSessionAndDestroy(deferDestroy = true)
+                            commitTextIfAllowed(targetId, savedPartial)
+                            return
                         }
-                        return
+
+                        if (!sessionState.usedDefaultLocaleFallback && (
+                                error == ERROR_LANGUAGE_NOT_SUPPORTED ||
+                                    error == ERROR_LANGUAGE_UNAVAILABLE
+                                )
+                        ) {
+                            sessionState.finalized = true
+                            finishSessionAndDestroy(deferDestroy = true)
+                            startInAppSession(true, 180L)
+                            return
+                        }
+
+                        val shouldFallbackToDialog = !sessionState.hasReceivedReady && (
+                            error == SpeechRecognizer.ERROR_CLIENT ||
+                                error == SpeechRecognizer.ERROR_SERVER ||
+                                error == ERROR_SERVER_DISCONNECTED ||
+                                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                                error == SpeechRecognizer.ERROR_AUDIO ||
+                                error == ERROR_TOO_MANY_REQUESTS ||
+                                error == ERROR_LANGUAGE_NOT_SUPPORTED ||
+                                error == ERROR_LANGUAGE_UNAVAILABLE ||
+                                error == ERROR_CANNOT_CHECK_SUPPORT
+                            )
+
+                        sessionState.finalized = true
+                        finishSessionAndDestroy(deferDestroy = true)
+
+                        if (shouldFallbackToDialog) {
+                            launchSystemFallback(targetId)
+                            return
+                        }
+
+                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                            val activity = latestContext.findActivity()
+                            val canShowRationale = activity != null && runCatching {
+                                ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)
+                            }.getOrDefault(false)
+                            permissionDialogMode = if (canShowRationale) {
+                                MicPermissionDialogMode.REQUEST
+                            } else {
+                                MicPermissionDialogMode.OPEN_SETTINGS
+                            }
+                            return
+                        }
+
+                        val msg = when (error) {
+                            SpeechRecognizer.ERROR_AUDIO -> "Gagal merekam suara. Periksa mikrofon."
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Koneksi internet dibutuhkan untuk dikte suara."
+                            SpeechRecognizer.ERROR_NO_MATCH -> "Suara belum dikenali, coba bicara lebih dekat."
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Tidak ada suara terdeteksi."
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Dikte sedang sibuk, coba sebentar lagi."
+                            ERROR_SERVER_DISCONNECTED -> "Layanan suara terputus. Coba lagi."
+                            ERROR_LANGUAGE_NOT_SUPPORTED, ERROR_LANGUAGE_UNAVAILABLE -> "Bahasa dikte belum tersedia di perangkat ini."
+                            SpeechRecognizer.ERROR_CLIENT -> null
+                            else -> "Dikte suara gagal. Coba lagi."
+                        }
+                        if (msg != null) latestOnToast(msg)
                     }
 
-                    val msg = when (error) {
-                        SpeechRecognizer.ERROR_AUDIO -> "Gagal merekam suara. Periksa mikrofon."
-                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Koneksi internet dibutuhkan untuk dikte suara."
-                        SpeechRecognizer.ERROR_NO_MATCH -> "Suara belum dikenali, coba bicara lebih dekat."
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Tidak ada suara terdeteksi."
-                        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Dikte sedang sibuk, coba sebentar lagi."
-                        ERROR_SERVER_DISCONNECTED -> "Layanan suara terputus. Coba lagi."
-                        ERROR_LANGUAGE_NOT_SUPPORTED, ERROR_LANGUAGE_UNAVAILABLE -> "Bahasa dikte belum tersedia di perangkat ini."
-                        SpeechRecognizer.ERROR_CLIENT -> null
-                        else -> "Dikte suara gagal. Coba lagi."
+                    override fun onResults(results: Bundle?) {
+                        if (sessionState.disposed || sessionState.sessionId != newSessionId || sessionState.finalized || sessionState.cancelled) return
+                        sessionState.finalized = true
+                        val recognized = runCatching {
+                            results
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                        }.getOrDefault("")
+                        val best = recognized.ifBlank { sessionState.lastPartial }
+                        val targetId = sessionState.targetNoteId
+                        finishSessionAndDestroy(deferDestroy = true)
+                        if (!commitTextIfAllowed(targetId, best)) {
+                            latestOnToast("Suara belum dikenali, coba lagi.")
+                        }
                     }
-                    if (msg != null) latestOnToast(msg)
-                }
 
-                override fun onResults(results: Bundle?) {
-                    if (sessionState.sessionId != newSessionId || sessionState.finalized || sessionState.cancelled) return
-                    sessionState.finalized = true
-                    val recognized = results
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    val best = recognized.ifBlank { sessionState.lastPartial }
-                    val targetId = sessionState.targetNoteId
-                    finishSessionAndDestroy()
-                    if (!commitTextIfAllowed(targetId, best)) {
-                        latestOnToast("Suara belum dikenali, coba lagi.")
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        if (sessionState.disposed || sessionState.sessionId != newSessionId || sessionState.finalized || sessionState.cancelled) return
+                        val stable = runCatching {
+                            partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                                ?.trim()
+                                .orEmpty()
+                        }.getOrDefault("")
+                        if (stable.isNotEmpty()) {
+                            sessionState.lastPartial = stable
+                            partialText = stable
+                        }
                     }
-                }
 
-                override fun onPartialResults(partialResults: Bundle?) {
-                    if (sessionState.sessionId != newSessionId || sessionState.finalized || sessionState.cancelled) return
-                    val stable = partialResults
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull()
-                        ?.trim()
-                        .orEmpty()
-                    if (stable.isNotEmpty()) {
-                        sessionState.lastPartial = stable
-                        partialText = stable
-                    }
-                }
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+            }
 
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
+            if (listenerResult.isFailure) {
+                sessionState.finalized = true
+                finishSessionAndDestroy(deferDestroy = true)
+                launchSystemFallback(latestNoteId)
+                return@Runnable
+            }
 
             partialText = ""
             rmsLevel = 0f
@@ -402,22 +492,32 @@ fun rememberDictationController(
                 sr.startListening(buildSpeechIntent(useDefaultLocale))
             }.onFailure {
                 sessionState.finalized = true
-                finishSessionAndDestroy()
+                finishSessionAndDestroy(deferDestroy = true)
                 launchSystemFallback(latestNoteId)
             }
+        }
+        sessionState.startRunnable = runnable
+        if (delayMs > 0L) {
+            mainHandler.postDelayed(runnable, delayMs)
+        } else {
+            mainHandler.post(runnable)
         }
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        if (sessionState.disposed) return@rememberLauncherForActivityResult
         if (granted) {
             permissionDialogMode = null
-            startInAppSession(false)
+            // Wait briefly after Android 14–16 permission dialog closes so the system
+            // speech recognition service sees the updated RECORD_AUDIO grant & resumed state.
+            startInAppSession(false, POST_PERMISSION_START_DELAY_MS)
         } else {
-            val activity = context as? Activity
-            val canAskAgain = activity != null &&
+            val activity = latestContext.findActivity()
+            val canAskAgain = activity != null && runCatching {
                 ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)
+            }.getOrDefault(false)
             if (!canAskAgain) {
                 permissionDialogMode = MicPermissionDialogMode.OPEN_SETTINGS
             } else {
@@ -427,11 +527,12 @@ fun rememberDictationController(
     }
 
     fun openAppSettingsForMic() {
+        val ctx = latestContext
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.fromParts("package", context.packageName, null)
-            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            data = Uri.fromParts("package", ctx.packageName, null)
+            if (ctx.findActivity() == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }.onFailure {
+        runCatching { ctx.startActivity(intent) }.onFailure {
             latestOnToast("Buka Setelan HP → Aplikasi → Teduh → Izin untuk mengaktifkan mikrofon.")
         }
     }
@@ -441,7 +542,11 @@ fun rememberDictationController(
         permissionDialogMode = null
         when (mode) {
             MicPermissionDialogMode.REQUEST -> {
-                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                runCatching {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }.onFailure {
+                    latestOnToast("Gagal meminta izin mikrofon. Coba aktifkan melalui Setelan HP.")
+                }
             }
             MicPermissionDialogMode.OPEN_SETTINGS -> {
                 openAppSettingsForMic()
@@ -452,19 +557,29 @@ fun rememberDictationController(
 
     fun stopAndCommit() {
         mainHandler.post {
-            if (!isListening || sessionState.finalized || sessionState.cancelled) return@post
+            if (sessionState.disposed || !isListening || sessionState.finalized || sessionState.cancelled) return@post
             val currentSessionId = sessionState.sessionId
             isProcessing = true
             rmsLevel = 0f
             val sr = sessionState.activeRecognizer
             if (sr != null) {
-                runCatching { sr.stopListening() }
-                scheduleFinalizeTimeout(currentSessionId, FINALIZE_TIMEOUT_MS)
+                val stopped = runCatching { sr.stopListening() }.isSuccess
+                if (stopped) {
+                    scheduleFinalizeTimeout(currentSessionId, FINALIZE_TIMEOUT_MS)
+                } else {
+                    sessionState.finalized = true
+                    val pending = sessionState.lastPartial
+                    val targetId = sessionState.targetNoteId
+                    finishSessionAndDestroy(deferDestroy = true)
+                    if (!commitTextIfAllowed(targetId, pending)) {
+                        latestOnToast("Tidak ada suara terdeteksi.")
+                    }
+                }
             } else {
                 sessionState.finalized = true
                 val pending = sessionState.lastPartial
                 val targetId = sessionState.targetNoteId
-                finishSessionAndDestroy()
+                finishSessionAndDestroy(deferDestroy = false)
                 if (!commitTextIfAllowed(targetId, pending)) {
                     latestOnToast("Tidak ada suara terdeteksi.")
                 }
@@ -474,10 +589,11 @@ fun rememberDictationController(
 
     fun cancelActiveInApp() {
         mainHandler.post {
+            sessionState.clearPendingStart()
             if (sessionState.activeRecognizer == null && !isListening) return@post
             sessionState.cancelled = true
             sessionState.lastPartial = ""
-            finishSessionAndDestroy()
+            finishSessionAndDestroy(deferDestroy = true)
         }
     }
 
@@ -487,27 +603,33 @@ fun rememberDictationController(
             stopAndCommit()
             return
         }
-        val hasMic = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
+        val ctx = latestContext
+        val hasMic = runCatching {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
         if (!hasMic) {
             permissionDialogMode = MicPermissionDialogMode.REQUEST
             return
         }
-        val available = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+        val available = runCatching {
+            SpeechRecognizer.isRecognitionAvailable(ctx.applicationContext)
+        }.getOrDefault(false)
         if (!available) {
             launchSystemFallback(latestNoteId)
             return
         }
-        startInAppSession(false)
+        startInAppSession(false, 0L)
     }
 
     DisposableEffect(Unit) {
+        sessionState.disposed = false
         onDispose {
+            sessionState.disposed = true
             sessionState.cancelled = true
+            sessionState.clearPendingStart()
             sessionState.clearTimeout()
-            sessionState.destroyRecognizer()
+            sessionState.destroyRecognizerImmediate()
         }
     }
 

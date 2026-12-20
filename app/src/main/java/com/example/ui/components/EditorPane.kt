@@ -69,6 +69,7 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Title
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,11 +82,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -95,6 +100,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -106,16 +113,24 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import com.example.R
 import com.example.data.AmbientSound
 import com.example.data.Note
@@ -136,6 +151,8 @@ fun EditorPane(
     note: Note?,
     title: String,
     body: TextFieldValue,
+    titleRevision: Int = 0,
+    bodyRevision: Int = 0,
     isLockedClosed: Boolean,
     isPreviewMode: Boolean,
     isFocusMode: Boolean,
@@ -156,6 +173,7 @@ fun EditorPane(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onFormat: (FormatKind) -> Unit,
+    onInsertLink: (label: String, url: String) -> Unit = { _, _ -> },
     onPickImage: () -> Unit,
     onInsertHtmlSkeleton: () -> Unit,
     onInsertHtmlIndent: () -> Unit,
@@ -250,10 +268,26 @@ fun EditorPane(
     val isHtml = note.type == NoteType.HTML
     val editorBg = noteEditorTintBg(note.color, teduh.isDark, palette.surface)
     val accentTint = noteAccentBar(note.color, teduh.isDark, palette.accent)
-    val wordCount = remember(body.text) { MarkdownUtils.wordCount(body.text) }
-    val readMin = remember(wordCount) { MarkdownUtils.readingMinutes(wordCount) }
     val scrollState = rememberScrollState()
     val showFloatingFormatDock = !isFocusMode && !isLockedClosed && !isPreviewMode && !readOnly
+
+    // Local editing buffers so every keystroke stays inside the field composable (zero ViewModel round-trip lag)
+    val titleState = remember(note.id) { mutableStateOf(title) }
+    val bodyState = remember(note.id) { mutableStateOf(body) }
+    LaunchedEffect(note.id, titleRevision) {
+        if (titleState.value != title) {
+            titleState.value = title
+        }
+    }
+    LaunchedEffect(note.id, bodyRevision) {
+        if (bodyState.value != body) {
+            bodyState.value = body
+        }
+    }
+
+    val bodyFocusRequester = remember { FocusRequester() }
+    var showLinkDialog by remember(note.id) { mutableStateOf(false) }
+    var linkInitialLabel by remember(note.id) { mutableStateOf("") }
 
     Box(
         modifier = modifier
@@ -472,39 +506,13 @@ fun EditorPane(
                         .widthIn(max = 720.dp)
                         .fillMaxWidth()
                 ) {
-                    // Editorial Title Field
-                    Box(modifier = Modifier.fillMaxWidth()) {
-                        if (title.isEmpty()) {
-                            Text(
-                                text = "Judul catatan…",
-                                fontFamily = if (isHtml) JetBrainsMono else Newsreader,
-                                fontWeight = FontWeight.Normal,
-                                fontStyle = FontStyle.Italic,
-                                fontSize = if (isHtml) 24.sp else 30.sp,
-                                lineHeight = 36.sp,
-                                color = palette.ink2.copy(alpha = 0.65f)
-                            )
-                        }
-                        BasicTextField(
-                            value = title,
-                            onValueChange = onTitleChanged,
-                            readOnly = readOnly || (isPreviewMode && !isLockedClosed),
-                            singleLine = false,
-                            maxLines = 4,
-                            textStyle = TextStyle(
-                                fontFamily = if (isHtml) JetBrainsMono else Newsreader,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = if (isHtml) 24.sp else 30.sp,
-                                lineHeight = 36.sp,
-                                color = palette.ink,
-                                letterSpacing = (-0.4).sp
-                            ),
-                            cursorBrush = SolidColor(palette.accent),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("editor_title_input")
-                        )
-                    }
+                    // Editorial Title Field (isolated so keystrokes never recompose EditorPane)
+                    NoteTitleField(
+                        titleState = titleState,
+                        isHtml = isHtml,
+                        readOnly = readOnly || (isPreviewMode && !isLockedClosed),
+                        onTitleChanged = onTitleChanged
+                    )
 
                     // Props Row: Folder, Tags & Quick Meta (hidden in Focus Mode)
                     if (!isFocusMode) {
@@ -520,16 +528,9 @@ fun EditorPane(
                             onRemoveTag = onRemoveTag
                         )
                         Spacer(modifier = Modifier.height(14.dp))
-                        val relTime = remember(note.updated) { MarkdownUtils.relativeTime(note.updated) }
-                        Text(
-                            text = "$wordCount kata · ±$readMin mnt baca · $relTime",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = palette.ink2,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.2.sp,
-                                fontFeatureSettings = "tnum"
-                            ),
-                            modifier = Modifier.fillMaxWidth()
+                        NoteMetaLine(
+                            bodyState = bodyState,
+                            updatedAt = note.updated
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = palette.hairline.copy(alpha = 0.6f))
@@ -653,101 +654,26 @@ fun EditorPane(
                         }
 
                         isPreviewMode && isHtml -> {
-                            HtmlPreviewWebView(htmlContent = body.text)
+                            HtmlPreviewWebView(htmlContent = bodyState.value.text)
                             Spacer(modifier = Modifier.height(110.dp))
                         }
 
                         isPreviewMode -> {
                             MarkdownPreview(
-                                source = body.text,
+                                source = bodyState.value.text,
                                 readOnly = readOnly,
                                 onToggleTask = onToggleTask
                             )
                         }
 
                         else -> {
-                            val density = LocalDensity.current
-                            val editorFont = if (isHtml) JetBrainsMono else teduh.noteFontFamily
-                            val editorFontSize = if (isHtml) 14.sp else teduh.noteFontSizeSp.sp
-                            val editorLineHeight = if (isHtml) 22.sp else (teduh.noteFontSizeSp * 1.85f).sp
-                            var bodyTextLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
-                            val ruledLineColor = palette.hairline.copy(alpha = if (teduh.isDark) 0.34f else 0.56f)
-                            val lineHeightPx = with(density) { editorLineHeight.toPx() }
-                            val baselineOffsetPx = with(density) { (editorFontSize.toPx() * 0.28f) }
-                            val strokeWidthPx = with(density) { 1.dp.toPx() }
-
-                            val bodyBoxModifier = if (isHtml) {
-                                Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 380.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(palette.surface2)
-                                    .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
-                                    .padding(16.dp)
-                            } else {
-                                Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 420.dp)
-                                    .drawBehind {
-                                        val layout = bodyTextLayout
-                                        var y: Float
-                                        if (layout != null && layout.lineCount > 0) {
-                                            var lastY = 0f
-                                            for (i in 0 until layout.lineCount) {
-                                                val lineY = layout.getLineBaseline(i) + baselineOffsetPx
-                                                drawLine(
-                                                    color = ruledLineColor,
-                                                    start = Offset(0f, lineY),
-                                                    end = Offset(size.width, lineY),
-                                                    strokeWidth = strokeWidthPx
-                                                )
-                                                lastY = lineY
-                                            }
-                                            y = lastY + lineHeightPx
-                                        } else {
-                                            y = lineHeightPx * 0.72f + baselineOffsetPx
-                                        }
-                                        while (y < size.height) {
-                                            drawLine(
-                                                color = ruledLineColor,
-                                                start = Offset(0f, y),
-                                                end = Offset(size.width, y),
-                                                strokeWidth = strokeWidthPx
-                                            )
-                                            y += lineHeightPx
-                                        }
-                                    }
-                            }
-
-                            Box(modifier = bodyBoxModifier) {
-                                if (body.text.isEmpty()) {
-                                    Text(
-                                        text = if (isHtml) "Tulis kode HTML5 di sini…" else "Tuangkan pikiranmu dengan tenang di sini…",
-                                        fontFamily = editorFont,
-                                        fontStyle = FontStyle.Italic,
-                                        fontSize = editorFontSize,
-                                        lineHeight = editorLineHeight,
-                                        color = palette.ink2.copy(alpha = 0.65f)
-                                    )
-                                }
-                                BasicTextField(
-                                    value = body,
-                                    onValueChange = onBodyChanged,
-                                    onTextLayout = { bodyTextLayout = it },
-                                    readOnly = readOnly,
-                                    textStyle = TextStyle(
-                                        fontFamily = editorFont,
-                                        fontSize = editorFontSize,
-                                        lineHeight = editorLineHeight,
-                                        color = palette.ink
-                                    ),
-                                    cursorBrush = SolidColor(palette.accent),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = if (isHtml) 380.dp else 420.dp)
-                                        .testTag("editor_body_input")
-                                )
-                            }
+                            NoteBodyEditor(
+                                bodyState = bodyState,
+                                isHtml = isHtml,
+                                readOnly = readOnly,
+                                focusRequester = bodyFocusRequester,
+                                onBodyChanged = onBodyChanged
+                            )
                             Spacer(modifier = Modifier.height(140.dp))
                         }
                     }
@@ -757,11 +683,6 @@ fun EditorPane(
 
         // Signature Floating Glass Bottom Formatting Dock (one-hand thumb comfort in edit mode)
         // Live Voice Dictation Banner
-        val pulseScale by animateFloatAsState(
-            targetValue = if (isDictating && !isDictationProcessing) 1f + (dictationRmsLevel * 0.65f) else 1f,
-            animationSpec = tween(durationMillis = 110),
-            label = "dictationPulseScale"
-        )
         AnimatedVisibility(
             visible = isDictating && !isLockedClosed && !readOnly && !isPreviewMode,
             enter = fadeIn() + slideInVertically { it / 2 },
@@ -773,6 +694,11 @@ fun EditorPane(
                 .padding(bottom = 82.dp)
                 .testTag("editor_dictation_banner")
         ) {
+            val pulseScale by animateFloatAsState(
+                targetValue = if (isDictating && !isDictationProcessing) 1f + (dictationRmsLevel * 0.65f) else 1f,
+                animationSpec = tween(durationMillis = 110),
+                label = "dictationPulseScale"
+            )
             Surface(
                 shape = CircleShape,
                 color = palette.surface,
@@ -947,18 +873,45 @@ fun EditorPane(
                                 .background(palette.hairline)
                         )
                         if (isHtml) {
-                        ToolbarIconBtn(Icons.Outlined.DashboardCustomize, R.string.cd_html_skeleton, onClick = onInsertHtmlSkeleton)
-                        ToolbarIconBtn(Icons.Outlined.Code, R.string.cd_html_indent, onClick = onInsertHtmlIndent)
-                    } else {
-                        ToolbarIconBtn(Icons.Outlined.FormatBold, R.string.cd_bold) { onFormat(FormatKind.BOLD) }
-                        ToolbarIconBtn(Icons.Outlined.FormatItalic, R.string.cd_italic) { onFormat(FormatKind.ITALIC) }
-                        ToolbarIconBtn(Icons.Outlined.Title, R.string.cd_heading) { onFormat(FormatKind.HEADING) }
-                        ToolbarIconBtn(Icons.AutoMirrored.Outlined.FormatListBulleted, R.string.cd_list) { onFormat(FormatKind.LIST) }
-                        ToolbarIconBtn(Icons.Outlined.CheckBox, R.string.cd_checklist) { onFormat(FormatKind.TASK) }
-                        ToolbarIconBtn(Icons.Outlined.FormatQuote, R.string.cd_quote) { onFormat(FormatKind.QUOTE) }
-                        ToolbarIconBtn(Icons.Outlined.Code, R.string.cd_code) { onFormat(FormatKind.CODE) }
-                        ToolbarIconBtn(Icons.Outlined.Link, R.string.cd_link) { onFormat(FormatKind.LINK) }
-                        ToolbarIconBtn(Icons.Outlined.Image, R.string.cd_add_image, onClick = onPickImage)
+                            ToolbarIconBtn(Icons.Outlined.DashboardCustomize, R.string.cd_html_skeleton, onClick = onInsertHtmlSkeleton)
+                            ToolbarIconBtn(Icons.Outlined.Code, R.string.cd_html_indent, onClick = onInsertHtmlIndent)
+                        } else {
+                            ToolbarIconBtn(Icons.Outlined.FormatBold, R.string.cd_bold) {
+                                onFormat(FormatKind.BOLD)
+                                runCatching { bodyFocusRequester.requestFocus() }
+                            }
+                            ToolbarIconBtn(Icons.Outlined.FormatItalic, R.string.cd_italic) {
+                                onFormat(FormatKind.ITALIC)
+                                runCatching { bodyFocusRequester.requestFocus() }
+                            }
+                            ToolbarIconBtn(Icons.Outlined.Title, R.string.cd_heading) {
+                                onFormat(FormatKind.HEADING)
+                                runCatching { bodyFocusRequester.requestFocus() }
+                            }
+                            ToolbarIconBtn(Icons.AutoMirrored.Outlined.FormatListBulleted, R.string.cd_list) {
+                                onFormat(FormatKind.LIST)
+                                runCatching { bodyFocusRequester.requestFocus() }
+                            }
+                            ToolbarIconBtn(Icons.Outlined.CheckBox, R.string.cd_checklist) {
+                                onFormat(FormatKind.TASK)
+                                runCatching { bodyFocusRequester.requestFocus() }
+                            }
+                            ToolbarIconBtn(Icons.Outlined.FormatQuote, R.string.cd_quote) {
+                                onFormat(FormatKind.QUOTE)
+                                runCatching { bodyFocusRequester.requestFocus() }
+                            }
+                            ToolbarIconBtn(Icons.Outlined.Code, R.string.cd_code) {
+                                onFormat(FormatKind.CODE)
+                                runCatching { bodyFocusRequester.requestFocus() }
+                            }
+                            ToolbarIconBtn(Icons.Outlined.Link, R.string.cd_link) {
+                                val current = bodyState.value
+                                val s = current.selection.min.coerceIn(0, current.text.length)
+                                val e = current.selection.max.coerceIn(0, current.text.length)
+                                linkInitialLabel = if (e > s) current.text.substring(s, e) else ""
+                                showLinkDialog = true
+                            }
+                            ToolbarIconBtn(Icons.Outlined.Image, R.string.cd_add_image, onClick = onPickImage)
                         }
                     }
                 }
@@ -1029,6 +982,402 @@ fun EditorPane(
             }
         }
     }
+
+    if (showLinkDialog) {
+        LinkInsertDialog(
+            initialLabel = linkInitialLabel,
+            onDismiss = {
+                showLinkDialog = false
+                runCatching { bodyFocusRequester.requestFocus() }
+            },
+            onConfirm = { label, url ->
+                showLinkDialog = false
+                onInsertLink(label, url)
+                runCatching { bodyFocusRequester.requestFocus() }
+            }
+        )
+    }
+}
+
+@Composable
+private fun NoteTitleField(
+    titleState: MutableState<String>,
+    isHtml: Boolean,
+    readOnly: Boolean,
+    onTitleChanged: (String) -> Unit
+) {
+    val palette = LocalTeduhColors.current.palette
+    val title = titleState.value
+    Box(modifier = Modifier.fillMaxWidth()) {
+        if (title.isEmpty()) {
+            Text(
+                text = "Judul catatan…",
+                fontFamily = if (isHtml) JetBrainsMono else Newsreader,
+                fontWeight = FontWeight.Normal,
+                fontStyle = FontStyle.Italic,
+                fontSize = if (isHtml) 24.sp else 30.sp,
+                lineHeight = 36.sp,
+                color = palette.ink2.copy(alpha = 0.65f)
+            )
+        }
+        BasicTextField(
+            value = title,
+            onValueChange = { next ->
+                val capped = next.take(200)
+                titleState.value = capped
+                onTitleChanged(capped)
+            },
+            readOnly = readOnly,
+            singleLine = false,
+            maxLines = 4,
+            textStyle = TextStyle(
+                fontFamily = if (isHtml) JetBrainsMono else Newsreader,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = if (isHtml) 24.sp else 30.sp,
+                lineHeight = 36.sp,
+                color = palette.ink,
+                letterSpacing = (-0.4).sp
+            ),
+            cursorBrush = SolidColor(palette.accent),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("editor_title_input")
+        )
+    }
+}
+
+@Composable
+private fun NoteMetaLine(
+    bodyState: MutableState<TextFieldValue>,
+    updatedAt: Long
+) {
+    val palette = LocalTeduhColors.current.palette
+    val text = bodyState.value.text
+    var wordCount by remember { mutableStateOf(MarkdownUtils.wordCount(text)) }
+    LaunchedEffect(text) {
+        delay(250L)
+        wordCount = MarkdownUtils.wordCount(text)
+    }
+    val readMin = remember(wordCount) { MarkdownUtils.readingMinutes(wordCount) }
+    val relTime = remember(updatedAt) { MarkdownUtils.relativeTime(updatedAt) }
+    Text(
+        text = "$wordCount kata · ±$readMin mnt baca · $relTime",
+        style = MaterialTheme.typography.labelSmall.copy(
+            color = palette.ink2,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.2.sp,
+            fontFeatureSettings = "tnum"
+        ),
+        modifier = Modifier.fillMaxWidth()
+    )
+}
+
+@Composable
+private fun NoteBodyEditor(
+    bodyState: MutableState<TextFieldValue>,
+    isHtml: Boolean,
+    readOnly: Boolean,
+    focusRequester: FocusRequester,
+    onBodyChanged: (TextFieldValue) -> Unit
+) {
+    val teduh = LocalTeduhColors.current
+    val palette = teduh.palette
+    val density = LocalDensity.current
+    val editorFont = if (isHtml) JetBrainsMono else teduh.noteFontFamily
+    val editorFontSize = if (isHtml) 14.sp else teduh.noteFontSizeSp.sp
+    val editorLineHeight = if (isHtml) 22.sp else (teduh.noteFontSizeSp * 1.85f).sp
+    val bodyTextLayout = remember { mutableStateOf<TextLayoutResult?>(null) }
+    val ruledLineColor = palette.hairline.copy(alpha = if (teduh.isDark) 0.34f else 0.56f)
+    val lineHeightPx = with(density) { editorLineHeight.toPx() }
+    val baselineOffsetPx = with(density) { (editorFontSize.toPx() * 0.28f) }
+    val strokeWidthPx = with(density) { 1.dp.toPx() }
+
+    val visualTransformation = remember(isHtml, palette.accent, palette.ink2, palette.surface2) {
+        if (isHtml) {
+            VisualTransformation.None
+        } else {
+            MarkdownVisualTransformation(
+                markerColor = palette.ink2.copy(alpha = 0.48f),
+                linkColor = palette.accent,
+                codeBgColor = palette.surface2
+            )
+        }
+    }
+
+    val bodyBoxModifier = if (isHtml) {
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 380.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(palette.surface2)
+            .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
+            .padding(16.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 420.dp)
+            .drawBehind {
+                val layout = bodyTextLayout.value
+                var y: Float
+                if (layout != null && layout.lineCount > 0) {
+                    var lastY = 0f
+                    for (i in 0 until layout.lineCount) {
+                        val lineY = layout.getLineBaseline(i) + baselineOffsetPx
+                        drawLine(
+                            color = ruledLineColor,
+                            start = Offset(0f, lineY),
+                            end = Offset(size.width, lineY),
+                            strokeWidth = strokeWidthPx
+                        )
+                        lastY = lineY
+                    }
+                    y = lastY + lineHeightPx
+                } else {
+                    y = lineHeightPx * 0.72f + baselineOffsetPx
+                }
+                while (y < size.height) {
+                    drawLine(
+                        color = ruledLineColor,
+                        start = Offset(0f, y),
+                        end = Offset(size.width, y),
+                        strokeWidth = strokeWidthPx
+                    )
+                    y += lineHeightPx
+                }
+            }
+    }
+
+    val body = bodyState.value
+    Box(modifier = bodyBoxModifier) {
+        if (body.text.isEmpty()) {
+            Text(
+                text = if (isHtml) "Tulis kode HTML5 di sini…" else "Tuangkan pikiranmu dengan tenang di sini…",
+                fontFamily = editorFont,
+                fontStyle = FontStyle.Italic,
+                fontSize = editorFontSize,
+                lineHeight = editorLineHeight,
+                color = palette.ink2.copy(alpha = 0.65f)
+            )
+        }
+        BasicTextField(
+            value = body,
+            onValueChange = { raw ->
+                val cur = bodyState.value
+                val next = if (
+                    !isHtml &&
+                    raw.text.length == cur.text.length + 1 &&
+                    raw.selection.collapsed &&
+                    raw.selection.start > 0 &&
+                    raw.text[raw.selection.start - 1] == '\n'
+                ) {
+                    MarkdownUtils.handleEnterContinuation(cur, raw) ?: raw
+                } else {
+                    raw
+                }
+                bodyState.value = next
+                onBodyChanged(next)
+            },
+            onTextLayout = { bodyTextLayout.value = it },
+            readOnly = readOnly,
+            visualTransformation = visualTransformation,
+            textStyle = TextStyle(
+                fontFamily = editorFont,
+                fontSize = editorFontSize,
+                lineHeight = editorLineHeight,
+                color = palette.ink
+            ),
+            cursorBrush = SolidColor(palette.accent),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = if (isHtml) 380.dp else 420.dp)
+                .focusRequester(focusRequester)
+                .testTag("editor_body_input")
+        )
+    }
+}
+
+/**
+ * Safe 1:1 VisualTransformation using OffsetMapping.Identity so Markdown styling
+ * (**bold**, *italic*, `code`, [link](url), # headings) is immediately visible in edit mode
+ * without ever shifting cursor offsets or breaking IME composition.
+ */
+private class MarkdownVisualTransformation(
+    private val markerColor: Color,
+    private val linkColor: Color,
+    private val codeBgColor: Color
+) : VisualTransformation {
+
+    override fun filter(text: AnnotatedString): TransformedText {
+        val raw = text.text
+        if (raw.isEmpty() || raw.length > 20_000) {
+            return TransformedText(text, OffsetMapping.Identity)
+        }
+        val builder = AnnotatedString.Builder(text)
+
+        HEADING_REGEX.findAll(raw).forEach { match ->
+            val markerEnd = match.groups[1]?.range?.last?.plus(1) ?: match.range.first
+            builder.addStyle(
+                style = SpanStyle(color = markerColor, fontWeight = FontWeight.Normal),
+                start = match.range.first,
+                end = markerEnd
+            )
+            builder.addStyle(
+                style = SpanStyle(fontWeight = FontWeight.SemiBold),
+                start = markerEnd,
+                end = match.range.last + 1
+            )
+        }
+
+        BOLD_REGEX.findAll(raw).forEach { match ->
+            val start = match.range.first
+            val end = match.range.last + 1
+            builder.addStyle(SpanStyle(color = markerColor), start, start + 2)
+            builder.addStyle(SpanStyle(fontWeight = FontWeight.Bold), start + 2, end - 2)
+            builder.addStyle(SpanStyle(color = markerColor), end - 2, end)
+        }
+
+        ITALIC_REGEX.findAll(raw).forEach { match ->
+            val start = match.range.first
+            val end = match.range.last + 1
+            builder.addStyle(SpanStyle(color = markerColor), start, start + 1)
+            builder.addStyle(SpanStyle(fontStyle = FontStyle.Italic), start + 1, end - 1)
+            builder.addStyle(SpanStyle(color = markerColor), end - 1, end)
+        }
+
+        CODE_REGEX.findAll(raw).forEach { match ->
+            val start = match.range.first
+            val end = match.range.last + 1
+            builder.addStyle(SpanStyle(color = markerColor), start, start + 1)
+            builder.addStyle(
+                SpanStyle(fontFamily = JetBrainsMono, background = codeBgColor),
+                start + 1,
+                end - 1
+            )
+            builder.addStyle(SpanStyle(color = markerColor), end - 1, end)
+        }
+
+        LINK_REGEX.findAll(raw).forEach { match ->
+            val labelGroup = match.groups[1] ?: return@forEach
+            val urlGroup = match.groups[2] ?: return@forEach
+            builder.addStyle(SpanStyle(color = markerColor), match.range.first, labelGroup.range.first)
+            builder.addStyle(
+                SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
+                labelGroup.range.first,
+                labelGroup.range.last + 1
+            )
+            builder.addStyle(
+                SpanStyle(color = markerColor),
+                labelGroup.range.last + 1,
+                urlGroup.range.last + 2
+            )
+        }
+
+        return TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
+    }
+
+    private companion object {
+        val HEADING_REGEX = Regex("(?m)^(#{1,6}\\s+)(.+)$")
+        val BOLD_REGEX = Regex("\\*\\*(?!\\s)([^\\n]+?)(?<!\\s)\\*\\*")
+        val ITALIC_REGEX = Regex("(?<!\\*)\\*(?!\\s|\\*)([^\\*\\n]+?)(?<!\\s|\\*)\\*(?!\\*)")
+        val CODE_REGEX = Regex("`([^`\\n]+)`")
+        val LINK_REGEX = Regex("\\[([^\\]\\n]+)]\\((https?://[^\\s)]+)\\)", RegexOption.IGNORE_CASE)
+    }
+}
+
+@Composable
+private fun LinkInsertDialog(
+    initialLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: (label: String, url: String) -> Unit
+) {
+    val palette = LocalTeduhColors.current.palette
+    var label by remember { mutableStateOf(initialLabel) }
+    var url by remember { mutableStateOf("https://") }
+    val trimmedUrl = url.trim()
+    val canConfirm = trimmedUrl.isNotEmpty() && !trimmedUrl.equals("https://", ignoreCase = true) && !trimmedUrl.equals("http://", ignoreCase = true)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
+        containerColor = palette.surface,
+        title = {
+            Text(
+                text = "Sisipkan tautan",
+                style = MaterialTheme.typography.titleMedium.copy(color = palette.ink)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Teks tautan (opsional)") },
+                    placeholder = { Text("Contoh: Dokumentasi") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = palette.accent,
+                        focusedLabelColor = palette.accent,
+                        cursorColor = palette.accent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("editor_link_label_input")
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("Alamat URL") },
+                    placeholder = { Text("https://contoh.com") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (canConfirm) onConfirm(label, url)
+                        }
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = palette.accent,
+                        focusedLabelColor = palette.accent,
+                        cursorColor = palette.accent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("editor_link_url_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(label, url) },
+                enabled = canConfirm,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.accent,
+                    contentColor = palette.accentInk
+                ),
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("editor_link_confirm_button")
+            ) {
+                Text("Sisipkan", style = MaterialTheme.typography.labelLarge)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                shape = CircleShape,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("editor_link_cancel_button")
+            ) {
+                Text("Batal", color = palette.ink2)
+            }
+        },
+        modifier = Modifier.testTag("editor_link_dialog")
+    )
 }
 
 @Composable

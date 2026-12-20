@@ -61,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +76,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.TeduhApplication
 import com.example.data.NoteFilter
+import com.example.reminder.ReminderScheduler
 import com.example.ui.components.EditorPane
 import com.example.ui.components.LoginScreen
 import com.example.ui.components.NoteListPane
@@ -251,13 +253,14 @@ fun TeduhApp(viewModel: TeduhViewModel) {
 
     // Foreground & reconnect auto-sync observers
     val lifecycleOwner = LocalLifecycleOwner.current
+    val latestOnHostStop by rememberUpdatedState(dictation::onHostStop)
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) {
                 viewModel.refreshBiometricStatus()
                 viewModel.syncOnForeground()
             } else if (event == Lifecycle.Event.ON_STOP) {
-                dictation.onHostStop()
+                latestOnHostStop()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -674,7 +677,12 @@ fun TeduhApp(viewModel: TeduhViewModel) {
                 onDeleteForever = { id -> viewModel.deleteForever(id, context) },
                 onDeleteSelectedForever = { viewModel.deleteSelectedForever(context) },
                 onEmptyTrash = viewModel::emptyTrash,
-                onLogout = viewModel::confirmLogout
+                onLogout = {
+                    state.reminders.keys.forEach { reminderNoteId ->
+                        runCatching { ReminderScheduler.cancel(context, reminderNoteId) }
+                    }
+                    viewModel.confirmLogout()
+                }
             )
 
             // Microphone permission explanation / settings dialog for voice dictation
@@ -802,6 +810,8 @@ private fun EditorPaneHost(
         note = state.selectedNote,
         title = editorState.title,
         body = editorState.body,
+        titleRevision = editorState.titleRevision,
+        bodyRevision = editorState.bodyRevision,
         isLockedClosed = state.isSelectedNoteLockedClosed,
         isPreviewMode = state.isPreviewMode,
         isFocusMode = state.isFocusMode,
@@ -818,10 +828,11 @@ private fun EditorPaneHost(
         dictationRmsLevel = dictationRmsLevel,
         onBack = viewModel::closeEditorToList,
         onTitleChanged = viewModel::onTitleChanged,
-        onBodyChanged = viewModel::onBodyChanged,
+        onBodyChanged = { viewModel.onBodyChanged(it) },
         onUndo = viewModel::undo,
         onRedo = viewModel::redo,
         onFormat = viewModel::applyMarkdownFormat,
+        onInsertLink = viewModel::insertMarkdownLink,
         onPickImage = onPickImage,
         onInsertHtmlSkeleton = viewModel::insertHtml5Skeleton,
         onInsertHtmlIndent = { viewModel.insertAtCursor("  ") },

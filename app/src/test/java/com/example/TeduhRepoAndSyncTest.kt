@@ -11,11 +11,14 @@ import com.example.data.local.TeduhDatabase
 import com.example.data.remote.SupabaseAuthClient
 import com.example.data.remote.SupabaseRestClient
 import com.example.data.repository.NoteRepository
+import com.example.reminder.NoteReminder
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -27,6 +30,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class TeduhRepoAndSyncTest {
     private lateinit var db: TeduhDatabase
+    private lateinit var prefsStore: PrefsStore
     private lateinit var repository: NoteRepository
 
     @Before
@@ -35,10 +39,11 @@ class TeduhRepoAndSyncTest {
         db = Room.inMemoryDatabaseBuilder(context, TeduhDatabase::class.java)
             .allowMainThreadQueries()
             .build()
+        prefsStore = PrefsStore(context)
         val http = OkHttpClient()
         repository = NoteRepository(
             dao = db.teduhDao(),
-            prefsStore = PrefsStore(context),
+            prefsStore = prefsStore,
             authClient = SupabaseAuthClient(http),
             restClient = SupabaseRestClient(http)
         )
@@ -128,5 +133,25 @@ class TeduhRepoAndSyncTest {
         val parsed = SupabaseRestClient.parseIso(microIso)
         assertTrue(parsed > 0L)
         assertEquals(0L, SupabaseRestClient.parseIso("bukan-tanggal"))
+    }
+
+    @Test
+    fun signOut_wipesAllPerAccountNotesFoldersRemindersAndOwnerState() = runTest {
+        prefsStore.lastUserId = "user-a"
+        prefsStore.isSeeded = true
+        prefsStore.saveReminder(
+            NoteReminder(noteId = "u1", title = "Rahasia A", triggerAtMs = 999_999L)
+        )
+        repository.saveNoteLocal(Note(id = "u1", title = "Rahasia A", body = "Isi A", folder = "Pribadi A"))
+        assertEquals(1, repository.notesFlow.first().size)
+        assertTrue(repository.foldersFlow.first().contains("Pribadi A"))
+
+        repository.signOut()
+
+        assertTrue(repository.notesFlow.first().isEmpty())
+        assertTrue(repository.foldersFlow.first().isEmpty())
+        assertTrue(prefsStore.loadReminders().isEmpty())
+        assertFalse(prefsStore.isSeeded)
+        assertNull(prefsStore.lastUserId)
     }
 }

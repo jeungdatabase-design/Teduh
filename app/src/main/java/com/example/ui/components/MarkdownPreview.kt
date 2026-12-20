@@ -84,7 +84,7 @@ fun MarkdownPreview(
                 is MdBlock.BulletItem -> block.text
                 is MdBlock.NumberedItem -> block.text
                 is MdBlock.TaskItem -> block.text
-                is MdBlock.CodeBlock, MdBlock.Rule, is MdBlock.Image -> null
+                is MdBlock.CodeBlock, MdBlock.Rule, is MdBlock.Image, MdBlock.BlankLine -> null
             }
             raw?.let {
                 buildInlineMarkdown(it, palette.accent, palette.surface2) { url ->
@@ -96,15 +96,17 @@ fun MarkdownPreview(
 
     val density = LocalDensity.current
     val ruledLineColor = palette.hairline.copy(alpha = if (teduh.isDark) 0.34f else 0.56f)
-    val baseLineHeightPx = with(density) { (baseSize * 1.85f).sp.toPx() }
+    val baseLineHeightSp = baseSize * 1.85f
+    val baseLineHeightPx = with(density) { baseLineHeightSp.sp.toPx() }
     val baseOffsetPx = with(density) { (baseSize.sp.toPx() * 0.28f) }
     val strokeWidthPx = with(density) { 1.dp.toPx() }
+    val blankLineHeightDp = with(density) { baseLineHeightPx.toDp() }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 420.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         if (blocks.isEmpty()) {
             Box(
@@ -334,7 +336,26 @@ fun MarkdownPreview(
                 }
 
                 is MdBlock.Image -> {
+                    Spacer(modifier = Modifier.height(4.dp))
                     AttachmentImageBlock(alt = block.alt, uri = block.uri)
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+
+                MdBlock.BlankLine -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(blankLineHeightDp)
+                            .drawBehind {
+                                val y = size.height * 0.72f + baseOffsetPx * 0.35f
+                                drawLine(
+                                    color = ruledLineColor,
+                                    start = Offset(0f, y),
+                                    end = Offset(size.width, y),
+                                    strokeWidth = strokeWidthPx
+                                )
+                            }
+                    )
                 }
             }
         }
@@ -446,7 +467,8 @@ private fun AttachmentImageBlock(alt: String, uri: String) {
 }
 
 private val inlineTokenRegex = Regex(
-    "`([^`]+)`|\\*\\*([^*]+)\\*\\*|(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)|~~([^~]+)~~|\\[([^\\]]+)]\\((https://[^\\s)]+)\\)"
+    "`([^`]+)`|\\*\\*([^*]+)\\*\\*|(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)|~~([^~]+)~~|\\[([^\\]]+)]\\(((?:https?://)[^\\s)]+)\\)",
+    RegexOption.IGNORE_CASE
 )
 
 private fun buildInlineMarkdown(
@@ -482,9 +504,13 @@ private fun buildInlineMarkdown(
                 pop()
             }
             m.groups[5] != null && m.groups[6] != null -> {
-                val url = m.groupValues[6]
-                // Strict https:// allowlist to prevent javascript:/data:/file: link injection
-                if (url.startsWith("https://")) {
+                val rawUrl = m.groupValues[6]
+                val safeUrl = when {
+                    rawUrl.startsWith("https://", ignoreCase = true) -> rawUrl
+                    rawUrl.startsWith("http://", ignoreCase = true) -> "https://" + rawUrl.substring(7)
+                    else -> null
+                }
+                if (safeUrl != null) {
                     pushLink(
                         LinkAnnotation.Clickable(
                             tag = "url",
@@ -494,7 +520,7 @@ private fun buildInlineMarkdown(
                                     textDecoration = TextDecoration.Underline
                                 )
                             ),
-                            linkInteractionListener = { onOpenHttpsLink(url) }
+                            linkInteractionListener = { onOpenHttpsLink(safeUrl) }
                         )
                     )
                     append(m.groupValues[5])
