@@ -1,0 +1,6 @@
+{
+  "name": "Teduh",
+  "description": "Aplikasi catatan tenang dalam bahasa Indonesia dengan Markdown, HTML5, enkripsi PIN, suara hujan, dan sinkronisasi Supabase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
